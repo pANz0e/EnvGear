@@ -1,0 +1,13 @@
+# 构建产物
+/envgear.exe
+/envgear
+*.exe
+*.test
+
+# 运行产物（每次跑都会生成，不入库）
+/runs/
+*.out
+
+# 本地覆盖的配置与密钥（不要把密钥提交进来）
+/configs/llm.local.yaml
+*.local.yaml

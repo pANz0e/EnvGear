@@ -1,0 +1,303 @@
+// Package planner 实现规划器智能体。
+//
+// 职责：把自然语言任务变成一份可机器执行的环境构建计划。
+// 它通过材料工具箱在规划期取物料，并把「容器内路径」写进计划——
+// 执行智能体因此永远不需要下载任何东西。
+package planner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+
+	"envgear/internal/agent"
+	"envgear/internal/contracts"
+	"envgear/internal/prompts"
+)
+
+// Request 是一次规划请求。
+type Request struct {
+	TaskID        string
+	RawInput      string
+	SourceDir     string // 用户已提供的源码目录；为空表示未提供
+	StagingDir    string
+	AllowAutofill bool
+	MaxStages     int
+	MaxRepair     int // 计划解析/校验失败后的修复轮次上限
+
+	// SearchBackend 是实际可用的检索后端名，用于如实填写溯源信息。
+	SearchBackend string
+	// NativeSearch 表示服务商是否提供了原生检索。
+	NativeSearch bool
+	// ExtraCheck 是可选的额外校验（例如检查物料是否真的落在磁盘上）。
+	// 返回的错误文本会进入修复轮，因此措辞要能让模型知道怎么改。
+	ExtraCheck func(*contracts.Plan) []string
+}
+
+// Result 是一次规划结果。
+type Result struct {
+	Plan      *contracts.Plan
+	Report    contracts.Report
+	RawAnswer string
+	RunResult *agent.Result
+	Repairs   int
+}
+
+// Planner 是规划器。
+type Planner struct {
+	ag  *agent.Agent
+	pro *prompts.Loader
+	log *slog.Logger
+}
+
+// New 创建规划器。
+func New(ag *agent.Agent, pro *prompts.Loader, logger *slog.Logger) *Planner {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Planner{ag: ag, pro: pro, log: logger.With("agent", "planner")}
+}
+
+// Plan 执行一次规划。
+func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
+	if strings.TrimSpace(req.RawInput) == "" {
+		return nil, fmt.Errorf("用户输入为空")
+	}
+	if req.MaxStages <= 0 {
+		req.MaxStages = 20
+	}
+	if req.MaxRepair < 0 {
+		req.MaxRepair = 0
+	}
+	if req.MaxRepair == 0 {
+		req.MaxRepair = 1
+	}
+
+	sourceMode := "unknown"
+	if req.SourceDir != "" {
+		sourceMode = "provided_source"
+	} else if looksLikeSourceRef(req.RawInput) {
+		sourceMode = "need_fetch"
+	}
+
+	vars := map[string]string{
+		"TaskID":        req.TaskID,
+		"RawInput":      req.RawInput,
+		"SourceMode":    sourceMode,
+		"SourceDir":     req.SourceDir,
+		"StagingDir":    req.StagingDir,
+		"AllowAutofill": strconv.FormatBool(req.AllowAutofill),
+		"MaxStages":     strconv.Itoa(req.MaxStages),
+	}
+
+	p.log.Info("开始规划", "task", req.TaskID, "source_mode", sourceMode)
+
+	run, err := p.ag.Run(ctx, agent.Input{
+		PromptName: prompts.PlannerSystem,
+		PromptVars: vars,
+		User:       buildUserMessage(req),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("规划器运行失败: %w", err)
+	}
+
+	res := &Result{RawAnswer: run.Answer, RunResult: run}
+	plan, report, parseErr := parseAndCheck(run.Answer)
+
+	for attempt := 0; attempt < req.MaxRepair; attempt++ {
+		if parseErr == nil && !report.HasError() {
+			break
+		}
+		problemText := ""
+		if parseErr != nil {
+			problemText = parseErr.Error()
+		} else {
+			problemText = report.Render()
+			// 纯函数校验过了，再做需要访问磁盘的额外检查（例如物料是否真的存在）。
+			if req.ExtraCheck != nil {
+				if extra := req.ExtraCheck(plan); len(extra) > 0 {
+					problemText += "\n[error] 物料校验:\n"
+					for _, e := range extra {
+						problemText += "  - " + e + "\n"
+					}
+				}
+			}
+		}
+		p.log.Warn("计划不可用，进入修复轮", "attempt", attempt+1, "problem", problemText)
+
+		previous := run.Answer
+		if len(previous) > 30000 {
+			previous = previous[:30000] + "\n...[已截断]"
+		}
+		repairAns, rerr := p.ag.Run(ctx, agent.Input{
+			PromptName: prompts.PlannerRepair,
+			PromptVars: map[string]string{
+				"Errors":   problemText,
+				"Previous": previous,
+			},
+			User: "请按要求重新输出修正后的计划 JSON。",
+		})
+		if rerr != nil {
+			return res, fmt.Errorf("修复轮调用失败: %w", rerr)
+		}
+		res.Repairs++
+		res.RawAnswer = repairAns.Answer
+		res.RunResult.ToolRecords = append(res.RunResult.ToolRecords, repairAns.ToolRecords...)
+		res.RunResult.Usage.PromptTokens += repairAns.Usage.PromptTokens
+		res.RunResult.Usage.CompletionTokens += repairAns.Usage.CompletionTokens
+		res.RunResult.Usage.TotalTokens += repairAns.Usage.TotalTokens
+
+		plan, report, parseErr = parseAndCheck(repairAns.Answer)
+	}
+
+	if parseErr != nil {
+		return res, fmt.Errorf("无法解析计划 JSON（已尝试 %d 次修复）: %w\n原始输出片段:\n%s",
+			res.Repairs, parseErr, snippet(res.RawAnswer, 1200))
+	}
+
+	// 用系统实际观测到的统计覆盖模型自报的数字，保证溯源可信。
+	applyReconStats(plan, res.RunResult, req)
+
+	res.Plan = plan
+	res.Report = report
+	if report.HasError() {
+		p.log.Warn("计划仍有硬拒绝项", "issues", len(report.Errors()))
+	} else {
+		p.log.Info("规划完成",
+			"stages", len(plan.Guide.Stages),
+			"targets", len(plan.Guide.Targets),
+			"materials", len(plan.Guide.Materials),
+			"warnings", len(report.Warnings()))
+	}
+	return res, nil
+}
+
+func buildUserMessage(req Request) string {
+	var b strings.Builder
+	b.WriteString("请为下面这个任务产出环境构建计划。\n\n")
+	b.WriteString("## 任务\n")
+	b.WriteString(req.RawInput)
+	b.WriteString("\n")
+	if req.SourceDir != "" {
+		b.WriteString("\n## 已提供的源码\n")
+		b.WriteString("源码已经在以下目录，先用 fs_list / fs_grep / fs_read 阅读它，不要再去下载：\n")
+		b.WriteString(req.SourceDir)
+		b.WriteString("\n")
+	}
+	b.WriteString("\n## 提醒\n")
+	if req.AllowAutofill {
+		b.WriteString("- 缺失信息请自行做合理假设，并写进 assumptions，不要停下来问我。\n")
+	} else {
+		b.WriteString("- 缺失关键信息时把 decision 设为 need_info 并在 open_questions 说明。\n")
+	}
+	b.WriteString("- 物料必须由你现在取到暂存区，并把真实 staging_path 与 sha256 写进 materials。\n")
+	b.WriteString("- 计划里执行者只认容器内路径（如 /src），不要写 URL。\n")
+	return b.String()
+}
+
+// looksLikeSourceRef 粗判用户输入里是否带了一个可获取的来源。
+func looksLikeSourceRef(s string) bool {
+	l := strings.ToLower(s)
+	for _, key := range []string{"http://", "https://", "git@", "github.com", "gitee.com", "gitlab.com", ".tar.gz", ".zip"} {
+		if strings.Contains(l, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseAndCheck 解析 JSON 并做规范化与校验。
+func parseAndCheck(answer string) (*contracts.Plan, contracts.Report, error) {
+	raw, err := extractJSON(answer)
+	if err != nil {
+		return nil, contracts.Report{}, err
+	}
+	var plan contracts.Plan
+	if err := json.Unmarshal([]byte(raw), &plan); err != nil {
+		return nil, contracts.Report{}, fmt.Errorf("JSON 解析失败: %w", err)
+	}
+	if plan.TaskID == "" {
+		plan.TaskID = plan.Guide.Task.TaskID
+	}
+	contracts.Normalize(&plan)
+	report := contracts.Validate(&plan)
+	return &plan, report, nil
+}
+
+// extractJSON 从模型输出里抠出 JSON 对象。
+func extractJSON(s string) (string, error) {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return "", fmt.Errorf("模型输出为空")
+	}
+	// 去掉 Markdown 代码块围栏。
+	if strings.HasPrefix(t, "```") {
+		if idx := strings.Index(t, "\n"); idx >= 0 {
+			t = t[idx+1:]
+		}
+		if idx := strings.LastIndex(t, "```"); idx >= 0 {
+			t = t[:idx]
+		}
+		t = strings.TrimSpace(t)
+	}
+	if strings.HasPrefix(t, "{") && json.Valid([]byte(t)) {
+		return t, nil
+	}
+	start := strings.Index(t, "{")
+	end := strings.LastIndex(t, "}")
+	if start < 0 || end <= start {
+		return "", fmt.Errorf("输出里找不到 JSON 对象（可能被截断或格式不对）")
+	}
+	candidate := t[start : end+1]
+	if json.Valid([]byte(candidate)) {
+		return candidate, nil
+	}
+	if !json.Valid([]byte(t)) {
+		// 报一个尽量可读的原因。
+		var probe map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(candidate), &probe); err != nil {
+			return "", fmt.Errorf("JSON 不合法: %w", err)
+		}
+	}
+	return candidate, nil
+}
+
+// applyReconStats 用系统观测值覆盖模型自报的侦察统计。
+func applyReconStats(plan *contracts.Plan, run *agent.Result, req Request) {
+	stats := contracts.ReconSummary{SearchBackend: req.SearchBackend}
+	if stats.SearchBackend == "" {
+		stats.SearchBackend = "none"
+	}
+	for _, rec := range run.ToolRecords {
+		stats.ToolCalls++
+		failed := rec.Error != ""
+		switch rec.Name {
+		case "web_search":
+			stats.SearchQueries++
+		case "web_fetch":
+			if !failed {
+				stats.URLsFetched++
+			}
+		case "download", "git_clone":
+			if !failed {
+				stats.MaterialsFetched++
+				stats.URLsFetched++
+			}
+		}
+	}
+	// 模型若声称降级了而我们没有原生检索，保持「无原生」这一事实。
+	if !req.NativeSearch && strings.EqualFold(stats.SearchBackend, "native") {
+		stats.SearchBackend = "builtin"
+	}
+	plan.ReconSummary = stats
+}
+
+func snippet(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "...(截断)"
+}

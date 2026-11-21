@@ -1,0 +1,319 @@
+// Command envgear 是 EnvGear 系统的命令行入口。
+//
+// 目前提供两个子命令：
+//
+//	envgear doctor   只做环境自检，不调用模型
+//	envgear plan     执行「自检 → 规划」流水线
+//
+// 调度器是系统的入口，后续阶段会作为 Stage 挂进同一条流水线，
+// 因此命令行接口保持稳定：始终是「描述任务 → 跑流水线 → 看产物」。
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"envgear/internal/config"
+	"envgear/internal/preflight"
+	"envgear/internal/prompts"
+	"envgear/internal/scheduler"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "plan":
+		if err := runPlan(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
+			os.Exit(1)
+		}
+	case "doctor":
+		if err := runDoctor(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
+			os.Exit(1)
+		}
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `EnvGear —— 环境构建多智能体系统
+
+用法:
+  envgear plan   --task "任务描述" [选项]
+  envgear plan   --task-file task.txt [选项]
+  envgear doctor [选项]
+
+plan 选项:
+  --task string          任务的自然语言描述
+  --task-file string     从文件读取任务描述
+  --id string            任务标识（默认按时间生成）
+  --source string        已提供的源码目录（给出后规划器会直接读它）
+  --allow-autofill bool  缺失信息时是否允许自动假设（默认 true）
+  --config string        运行侧配置路径（默认 configs/llm.yaml）
+  --prompts string       提示词目录（存在则覆盖内嵌提示词，默认 prompts）
+  --out string           产出目录（默认 runs）
+  --provider string      覆盖角色绑定的 provider
+  --model string         覆盖模型名
+  --api-key string       临时覆盖密钥（避免密钥落盘）
+  --skip-checks          跳过环境自检
+  --require-runtime      容器运行时缺失时视为硬失败
+  --log-level string     debug | info | warn | error（默认 info）
+
+doctor 选项:
+  --config / --prompts / --require-runtime / --provider
+
+示例:
+  envgear plan --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
+  envgear plan --task "把 https://github.com/xxx/yyy 跑起来" --out runs
+  envgear doctor
+
+密钥通过环境变量提供，例如:
+  PowerShell:  $env:DEEPSEEK_API_KEY = "sk-..."
+  代理:        $env:HTTPS_PROXY = "http://127.0.0.1:7897"
+`)
+}
+
+type commonFlags struct {
+	configPath     string
+	promptsDir     string
+	provider       string
+	model          string
+	apiKey         string
+	skipChecks     bool
+	requireRuntime bool
+	logLevel       string
+}
+
+func addCommonFlags(fs *flag.FlagSet, c *commonFlags) {
+	fs.StringVar(&c.configPath, "config", "configs/llm.yaml", "运行侧配置路径")
+	fs.StringVar(&c.promptsDir, "prompts", "prompts", "提示词目录（存在则覆盖内嵌提示词）")
+	fs.StringVar(&c.provider, "provider", "", "覆盖 provider")
+	fs.StringVar(&c.model, "model", "", "覆盖模型名")
+	fs.StringVar(&c.apiKey, "api-key", "", "临时覆盖密钥")
+	fs.BoolVar(&c.skipChecks, "skip-checks", false, "跳过环境自检")
+	fs.BoolVar(&c.requireRuntime, "require-runtime", false, "容器运行时缺失视为硬失败")
+	fs.StringVar(&c.logLevel, "log-level", "info", "日志级别")
+}
+
+func runPlan(args []string) error {
+	fs := flag.NewFlagSet("plan", flag.ExitOnError)
+	var c commonFlags
+	addCommonFlags(fs, &c)
+	taskText := fs.String("task", "", "任务描述")
+	taskFile := fs.String("task-file", "", "从文件读取任务描述")
+	taskID := fs.String("id", "", "任务标识")
+	source := fs.String("source", "", "已提供的源码目录")
+	allowAutofill := fs.Bool("allow-autofill", true, "缺失信息时允许自动假设")
+	outDir := fs.String("out", "runs", "产出目录")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	raw := strings.TrimSpace(*taskText)
+	if *taskFile != "" {
+		b, err := os.ReadFile(*taskFile)
+		if err != nil {
+			return fmt.Errorf("读取任务文件失败: %w", err)
+		}
+		raw = strings.TrimSpace(string(b))
+	}
+	if raw == "" {
+		return fmt.Errorf("必须提供 --task 或 --task-file")
+	}
+
+	if *source != "" {
+		abs, err := filepath.Abs(*source)
+		if err != nil {
+			return fmt.Errorf("源码目录解析失败: %w", err)
+		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+			return fmt.Errorf("源码目录不存在或不是目录: %s", abs)
+		}
+		*source = abs
+	}
+
+	id := *taskID
+	if id == "" {
+		id = "task-" + time.Now().Format("20060102-150405")
+	}
+
+	// 日志同时写 stderr 与任务目录下的 run.log。
+	logFile, err := openLogFile(*outDir, id)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	logger := slog.New(slog.NewTextHandler(
+		io.MultiWriter(os.Stderr, logFile),
+		&slog.HandlerOptions{Level: parseLevel(c.logLevel)},
+	))
+	slog.SetDefault(logger)
+
+	cfg, err := config.Load(c.configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := cfg.Resolve("planner", c.provider, c.model, c.apiKey)
+	if err != nil {
+		return fmt.Errorf("解析 planner 配置失败: %w\n提示：请设置环境变量 %s，或用 --api-key 临时提供",
+			err, apiKeyHint(cfg))
+	}
+	logger.Info("配置就绪", "planner", resolved.Summary())
+
+	pro := prompts.New(c.promptsDir)
+	if pro.OverrideDir() == "" {
+		logger.Info("使用内嵌提示词（磁盘覆盖目录不存在）", "dir", c.promptsDir)
+	} else {
+		logger.Info("使用磁盘提示词覆盖", "dir", pro.OverrideDir())
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	sch := scheduler.New(scheduler.Options{
+		Config:         cfg,
+		Resolved:       resolved,
+		Prompts:        pro,
+		Logger:         logger,
+		OutDir:         *outDir,
+		ConfigPath:     c.configPath,
+		PromptsDir:     c.promptsDir,
+		SkipChecks:     c.skipChecks,
+		RequireRuntime: c.requireRuntime,
+	})
+
+	task := &scheduler.Task{
+		ID:            id,
+		RawInput:      raw,
+		SourceDir:     *source,
+		AllowAutofill: *allowAutofill,
+	}
+	start := time.Now()
+	state, err := sch.Run(ctx, task)
+	elapsed := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(os.Stderr, "\n完成，耗时 %s\n", elapsed)
+	fmt.Fprintf(os.Stderr, "产出目录: %s\n", state.OutDir)
+	fmt.Fprintf(os.Stderr, "  plan.json     机器可读计划\n")
+	fmt.Fprintf(os.Stderr, "  plan.yaml     人类可读计划\n")
+	fmt.Fprintf(os.Stderr, "  summary.md    摘要报告\n")
+	fmt.Fprintf(os.Stderr, "  transcript.json  完整对话转录\n")
+	fmt.Fprintf(os.Stderr, "  tool_calls.jsonl 工具调用记录\n")
+	if state.Plan != nil {
+		fmt.Fprintf(os.Stderr, "\n处置建议: %s\n", state.Plan.Decision)
+		fmt.Fprintf(os.Stderr, "容器 %d 个，物料 %d 份，里程碑 %d 个\n",
+			len(state.Plan.Guide.Targets), len(state.Plan.Guide.Materials), len(state.Plan.Guide.Stages))
+		if n := len(state.PlanWarnings); n > 0 {
+			fmt.Fprintf(os.Stderr, "计划警告 %d 条（见 summary.md）\n", n)
+		}
+	}
+	return nil
+}
+
+func runDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	var c commonFlags
+	addCommonFlags(fs, &c)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(c.configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := cfg.Resolve("planner", c.provider, c.model, c.apiKey)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "警告: planner 配置解析失败: %v\n", err)
+	}
+
+	pro := prompts.New(c.promptsDir)
+	workDir, _ := os.Getwd()
+	staging := filepath.Join(workDir, "runs", ".staging-probe")
+
+	report := preflight.Run(context.Background(), preflight.Options{
+		RequireRuntime: c.requireRuntime,
+		WorkDir:        workDir,
+		StagingDir:     staging,
+		ConfigPath:     c.configPath,
+		PromptsDir:     c.promptsDir,
+		APIHost:        hostOf(resolved),
+	})
+	fmt.Fprintln(os.Stderr, "环境自检结果:")
+	fmt.Fprint(os.Stderr, report.Render())
+	if report.HasFailure() {
+		return fmt.Errorf("自检存在硬失败项")
+	}
+	fmt.Fprintln(os.Stderr, "\n提示词清单:")
+	for _, n := range pro.Names() {
+		fmt.Fprintf(os.Stderr, "  - %s\n", n)
+	}
+	return nil
+}
+
+func hostOf(res *config.Resolved) string {
+	if res == nil {
+		return ""
+	}
+	u := res.Provider.BaseURL
+	if i := strings.Index(u, "://"); i >= 0 {
+		u = u[i+3:]
+	}
+	if i := strings.IndexAny(u, "/?#"); i >= 0 {
+		u = u[:i]
+	}
+	return u
+}
+
+func apiKeyHint(cfg *config.File) string {
+	p, ok := cfg.Provider("deepseek")
+	if !ok {
+		return "服务商对应的 api_key_env"
+	}
+	if p.APIKeyEnv != "" {
+		return p.APIKeyEnv
+	}
+	return "该服务商的 api_key_env"
+}
+
+func openLogFile(outDir, id string) (*os.File, error) {
+	dir := filepath.Join(outDir, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建产出目录失败: %w", err)
+	}
+	return os.OpenFile(filepath.Join(dir, "run.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+}
+
+func parseLevel(s string) slog.Level {
+	switch strings.ToLower(s) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
+}
