@@ -83,6 +83,10 @@ type ChatResponse struct {
 	FinishReason string
 	// NativeSearchUsed 表示本次响应里出现了服务端工具调用（我们无法干预其过程）。
 	NativeSearchUsed bool
+	// Extra 保存服务商返回、但我们没有建模的消息字段（例如 reasoning_content）。
+	// 不做建模是有意的：不同服务商的思考/引用字段各不相同，硬编码会漏。
+	// 调用方（尤其是日志）可以据此保留原始信息，而不是静默丢弃。
+	Extra map[string]json.RawMessage
 }
 
 // ProviderInfo 描述当前客户端连接的服务商。
@@ -104,4 +108,21 @@ type Client interface {
 	Info() ProviderInfo
 	// Timeout 返回建议的单次调用超时。
 	Timeout() time.Duration
+}
+
+// attemptKey 用于把「第几次尝试」透传给下层（重试时调用方逐次递增）。
+type attemptKey struct{}
+
+// WithAttempt 在上下文里标记这是本轮的第二次/第三次尝试。
+// 客户端本身不关心重试，但日志需要区分「首次尝试失败」和「重试成功」。
+func WithAttempt(ctx context.Context, attempt int) context.Context {
+	return context.WithValue(ctx, attemptKey{}, attempt)
+}
+
+// AttemptFrom 读取上下文里的尝试序号，缺省返回 1。
+func AttemptFrom(ctx context.Context) int {
+	if v, ok := ctx.Value(attemptKey{}).(int); ok && v > 0 {
+		return v
+	}
+	return 1
 }

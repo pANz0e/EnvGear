@@ -223,7 +223,42 @@ func (c *openAIClient) Chat(ctx context.Context, req ChatRequest) (*ChatResponse
 		Usage:            parsed.Usage,
 		FinishReason:     choice.FinishReason,
 		NativeSearchUsed: native,
+		Extra:            extractMessageExtra(payload),
 	}, nil
+}
+
+// extractMessageExtra 把 choices[0].message 里我们没有建模的字段原样取出。
+//
+// 典型例子是 reasoning_content（思考内容），以及各家自定义的引用/检索字段。
+// 不建模不等于要丢弃：日志与调试都依赖这些原始信息。
+func extractMessageExtra(payload []byte) map[string]json.RawMessage {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &top); err != nil {
+		return nil
+	}
+	rawChoices, ok := top["choices"]
+	if !ok {
+		return nil
+	}
+	var choices []map[string]json.RawMessage
+	if err := json.Unmarshal(rawChoices, &choices); err != nil || len(choices) == 0 {
+		return nil
+	}
+	rawMsg, ok := choices[0]["message"]
+	if !ok {
+		return nil
+	}
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(rawMsg, &msg); err != nil {
+		return nil
+	}
+	delete(msg, "role")
+	delete(msg, "content")
+	delete(msg, "tool_calls")
+	if len(msg) == 0 {
+		return nil
+	}
+	return msg
 }
 
 func toWireMessages(msgs []Message) []wireMessage {

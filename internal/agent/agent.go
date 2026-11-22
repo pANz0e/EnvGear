@@ -144,6 +144,7 @@ func (a *Agent) Run(ctx context.Context, in Input) (*Result, error) {
 		{Role: llm.RoleUser, Content: in.User},
 	}
 
+	// agent loop start
 	steps := 0
 	guard := newRepeatGuard()
 	guardBlocked := 0
@@ -297,7 +298,9 @@ func (a *Agent) chat(ctx context.Context, msgs []llm.Message, withTools bool) (*
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		resp, err := a.opts.Client.Chat(ctx, req)
+		// 把尝试序号透传下去，日志才能区分「首次失败」与「重试成功」。
+		callCtx := llm.WithAttempt(ctx, i+1)
+		resp, err := a.opts.Client.Chat(callCtx, req)
 		if err == nil {
 			return resp, nil
 		}

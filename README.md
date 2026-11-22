@@ -38,8 +38,25 @@ go run ./cmd/envgear plan --task "把这个项目跑起来" --source .\testdata\
 | `summary.md` | 摘要报告：容器、物料、里程碑、探针、假设、警告 |
 | `transcript.json` | 完整对话转录（含每次工具调用） |
 | `tool_calls.jsonl` | 工具调用流水，便于排查 |
+| `llm/calls-*.jsonl` | **每次模型调用的请求与响应**（默认开启，见下） |
+| `llm/tools.json` | 本次会话的工具清单（只写一次） |
 | `planner_raw.txt` | 模型最后一次原始输出 |
 | `run.log` | 运行日志 |
+
+### 模型调用日志
+
+每次调用大模型都会往 `runs/<任务标识>/llm/calls-*.jsonl` 追加一行，记录
+**本次新增的消息全文 + 完整上下文的结构摘要 + 完整响应（含未建模字段）+ 用量 + 延迟 + 错误分类**。
+`full_request: true` 时额外存完整上下文，可直接离线回放。
+
+它是在 `llm.Client` 这一层用装饰器截获的，智能体代码完全不感知：
+
+```go
+client := llmlog.Wrap(llm.NewOpenAI(opts), recorder, "planner")
+```
+
+开关与参数在 `configs/llm.yaml` 的 `logging.llm_calls` 下，默认开启、默认脱敏。
+细节见 [`docs/llm-call-log.md`](docs/llm-call-log.md)。
 
 ## 目录结构
 
@@ -56,6 +73,7 @@ EnvGear/
 │   ├── config/            配置加载与角色解析
 │   ├── contracts/         计划数据结构 + 缺省值物化 + 校验
 │   ├── llm/               模型客户端（OpenAI 兼容协议）
+│   ├── llmlog/            模型调用日志（Client 装饰器 + JSONL 记录器）
 │   ├── planner/           规划器
 │   ├── preflight/         环境自检
 │   ├── prompts/           提示词加载器（内嵌 + 磁盘覆盖）
@@ -68,8 +86,11 @@ EnvGear/
 
 ### 工具层的安全边界
 
-规划期工具**只读外部世界、只写物料暂存区**，没有任何工具能执行命令、写容器、改系统配置。
+规划期工具**只读外部世界、只写物料暂存区**，没有工具能修改容器或改系统配置。
 即使规划器被网页内容注入，最坏结果也只是「产出一份烂计划」，会被计划校验器拦下。
+
+唯一的例外是兜底 `shell`（见下文），它带有破坏性命令拦截与密钥剥离，并且只约束工作目录，
+不是沙箱——真正的隔离靠执行阶段的容器。
 
 联网工具不做域名白名单，只做地址空间过滤：拒绝回环 / 私有网段 / 链路本地地址（含云元数据端点）
 与非 HTTP/HTTPS 协议。用量由预算控制（工具调用次数、检索次数、抓取字节数），而不是清单。
@@ -83,16 +104,64 @@ EnvGear/
 - 多容器共用同一份物料，不重复下载；
 - 换物料来源时（tar.gz 换成 deb），只要挂载点不变，计划的 stage 正文可以一字不改。
 
-### 检索工具：原生优先，自带兜底
+### 工具装配：一个 Profile 决定要哪些工具组
 
-`web_search` 是一个壳，下面挂两种后端：
+`tools.Assemble(profile, opts)` 按声明装配，而不是为每个智能体复制一份代码：
 
-- **原生检索**：服务商在服务端执行（智谱 GLM 的 `web_search` 服务端工具即属此类），
-  由配置里的 `capabilities.web_search` 声明；
-- **自带检索**：SearXNG 或 DuckDuckGo，当原生不可用或未声明时使用。
+```go
+type Profile struct {
+    Name       string
+    FS         bool // fs_list / fs_read / fs_grep
+    Web        bool // web_search / web_fetch
+    Material   bool // download / unpack / git_clone
+    Shell      bool // shell（兜底）
+    Background bool // background_run / background_poll
+    SubAgent   bool // spawn_subagent
+}
+```
 
-配置声明可用则优先原生，失败则降级自带，两者都不可用则工具返回明确错误供模型改策略。
-降级会记录进计划的 `recon_summary`，不静默。
+规划器用 `tools.ReconProfile`（12 个工具）：只读外部世界 + 把物料取到暂存区。
+将来的 worker 会用执行 profile（容器内 exec、写文件），analyzer 用只读排查 profile。
+
+### 兜底 shell
+
+`shell` 是给所有智能体的最后手段，用于专用工具覆盖不到的边角检查：
+
+- 工作目录限制在项目根内（`SafePath`）
+- 明显破坏性的片段直接拒绝（`rm -rf /`、`mkfs`、`dd of=/dev/…`、`shutdown`、`format c:` 等）
+- 子进程环境里剥离所有 `API_KEY` / `TOKEN` / `SECRET` 类变量，避免被脚本 echo 进日志
+- 有超时与输出上限；超时提示改用 `background_run`
+- Windows 默认用 PowerShell（bash 常指向 WSL，路径会错位成 `/mnt/…`），description 里会告诉模型当前语法
+
+**能力边界要清楚**：它只约束「工作目录」与「命令片段」，**约束不了命令内部写的绝对路径**。
+真正的隔离要靠后续的容器，不要把它当沙箱用。
+
+### 上下文压缩阈值：按模型窗口算，不写死
+
+`agent.max_context_chars: 0`（默认）表示按 provider 的 `context_window_tokens` 自动推算：
+
+```
+阈值字符数 = 窗口 token × 3 字符/token × 70%
+```
+
+128k 窗口 → 约 268,800 字符；1M 窗口 → 约 2,100,000 字符。
+不写死一个数是因为：128k 与 1M 用同一个阈值，前者会在快满时才压缩，后者会在只用了百分之几时就白压一次。
+需要手工压测时再填具体数字覆盖。
+
+### 检索工具：服务商优先，自建兜底
+
+`web_search` 是一个壳，下面挂三种后端，按可用性自动选择：
+
+1. **服务端工具**（`capabilities.web_search.server_tool: true`，目前只有智谱 GLM 形状）：模型在服务端检索，我们看不到过程；
+2. **服务商检索接口**（`tools.retrieval.provider`，例如 DeepSeek 的 `/v1/tools/search`、`/v1/tools/fetch`）：
+   由**我们的代码**执行的函数工具，可控、可计数、可审计，`web_fetch` 优先用它拿 Markdown；
+3. **自建后端**（`web_search.builtin_backend`）+ 本地 HTTP 抓取。
+
+选型理由与两条官方路径的区别见 [`docs/retrieval.md`](docs/retrieval.md)。
+注意 DeepSeek 的模型内检索叫 `deepseek_web_search`，与 GLM 的 `web_search` 形状不兼容，
+所以 DeepSeek 必须保持 `server_tool: false`，改用 `tools.retrieval`。
+
+服务商抓取失败时会自动回退本地抓取，并在输出里写明回退原因；检索不可用只影响单个工具，不会让规划失败。
 
 ### 计划的硬约束
 
@@ -104,6 +173,8 @@ EnvGear/
 
 `configs/llm.yaml` 里已经预置三家 OpenAI 兼容服务商：DeepSeek、智谱 GLM、阿里云百炼。
 密钥只通过环境变量读取（`api_key_env`），或命令行 `--api-key` 临时覆盖。
+
+**每个字段的含义、可选值、默认值与「是否真的生效」，见 [`docs/llm-config.md`](docs/llm-config.md)。**
 
 切换模型示例：
 

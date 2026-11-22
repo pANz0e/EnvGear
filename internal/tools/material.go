@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,11 +29,42 @@ type downloadArgs struct {
 	ExpectedSHA256 string `json:"expected_sha256"`
 }
 
+// MaterialOptions 是物料获取工具的配置。
+type MaterialOptions struct {
+	// RequireSHA256 为 true 时，下载必须带 expected_sha256 才放行。
+	// 用于「目标可复现优先于便捷」的场景：先取官方 .sha256 文件，再带摘要下载。
+	RequireSHA256 bool
+	// GitCloneTimeoutSec 是单次克隆的超时。
+	GitCloneTimeoutSec int
+	// GitCloneDepth 是浅克隆深度（模型没指定时使用）。
+	GitCloneDepth int
+	// GitCloneMaxRepoMB 是克隆后工作目录的体积上限，超出即删除并报错。
+	GitCloneMaxRepoMB int
+}
+
+func (o MaterialOptions) withDefaults() MaterialOptions {
+	if o.GitCloneTimeoutSec <= 0 {
+		o.GitCloneTimeoutSec = 180
+	}
+	if o.GitCloneDepth <= 0 {
+		o.GitCloneDepth = 1
+	}
+	if o.GitCloneMaxRepoMB <= 0 {
+		o.GitCloneMaxRepoMB = 512
+	}
+	return o
+}
+
 // DownloadTool 下载制品到暂存区，并返回实测摘要与大小。
-type DownloadTool struct{ env *Env }
+type DownloadTool struct {
+	env  *Env
+	opts MaterialOptions
+}
 
 // NewDownloadTool 创建 download。
-func NewDownloadTool(env *Env) *DownloadTool { return &DownloadTool{env: env} }
+func NewDownloadTool(env *Env, opts MaterialOptions) *DownloadTool {
+	return &DownloadTool{env: env, opts: opts.withDefaults()}
+}
 
 func (t *DownloadTool) Name() string { return "download" }
 func (t *DownloadTool) Slow() bool   { return true }
@@ -57,6 +89,10 @@ func (t *DownloadTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 	u, err := checkURL(a.URL, t.env.Limits.DenyPrivate)
 	if err != nil {
 		return "", err
+	}
+	if t.opts.RequireSHA256 && strings.TrimSpace(a.ExpectedSHA256) == "" {
+		return "", fmt.Errorf("本次运行要求下载必须带 expected_sha256。" +
+			"请先下载官方校验文件（例如 .sha256 / SHASUMS）拿到摘要，再带摘要重新下载")
 	}
 	name := a.Name
 	if name == "" {
@@ -319,10 +355,15 @@ type cloneArgs struct {
 
 // GitCloneTool 用 git 命令浅克隆仓库。
 // 需要 AllowShell 且机器上有 git；否则该工具不会注册。
-type GitCloneTool struct{ env *Env }
+type GitCloneTool struct {
+	env  *Env
+	opts MaterialOptions
+}
 
 // NewGitCloneTool 创建 git_clone。
-func NewGitCloneTool(env *Env) *GitCloneTool { return &GitCloneTool{env: env} }
+func NewGitCloneTool(env *Env, opts MaterialOptions) *GitCloneTool {
+	return &GitCloneTool{env: env, opts: opts.withDefaults()}
+}
 
 func (t *GitCloneTool) Name() string { return "git_clone" }
 func (t *GitCloneTool) Slow() bool   { return true }
@@ -362,7 +403,7 @@ func (t *GitCloneTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 	}
 	depth := a.Depth
 	if depth <= 0 {
-		depth = 1
+		depth = t.opts.GitCloneDepth
 	}
 
 	args := []string{"clone", "--depth", fmt.Sprint(depth)}
@@ -371,13 +412,29 @@ func (t *GitCloneTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 	}
 	args = append(args, a.URL, dest)
 
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	cctx, cancel := context.WithTimeout(ctx, time.Duration(t.opts.GitCloneTimeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "git", args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		if cctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("git clone 超过 %d 秒被中止；可用 depth 参数减小克隆量",
+				t.opts.GitCloneTimeoutSec)
+		}
+		_ = os.RemoveAll(dest)
 		return "", fmt.Errorf("git clone 失败: %w\n输出: %s", err, truncateText(string(out), 2000))
+	}
+
+	// 体积上限：浅克隆也可能拉下超大仓库，超出就删除并报错，避免把磁盘写满。
+	if size, sizeErr := dirSize(dest); sizeErr == nil {
+		limit := int64(t.opts.GitCloneMaxRepoMB) << 20
+		if limit > 0 && size > limit {
+			_ = os.RemoveAll(dest)
+			return "", fmt.Errorf("克隆结果 %d MB 超过上限 %d MB，已删除。"+
+				"请改用发布页的源码归档（通常更小），或提高 tools.git_clone.max_repo_mb",
+				size>>20, t.opts.GitCloneMaxRepoMB)
+		}
 	}
 
 	commit := ""
@@ -394,4 +451,22 @@ func (t *GitCloneTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 func ToolAvailable(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+// dirSize 统计目录体积（含 .git），用于克隆后的体积上限检查。
+func dirSize(root string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if info, statErr := d.Info(); statErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
 }

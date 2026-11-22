@@ -17,6 +17,7 @@ import (
 
 	"envgear/internal/config"
 	"envgear/internal/contracts"
+	"envgear/internal/llmlog"
 	"envgear/internal/preflight"
 	"envgear/internal/prompts"
 )
@@ -44,6 +45,9 @@ type RunState struct {
 	PlanWarnings []string
 	// Decision 是规划器给出的处置建议。
 	Decision string
+	// LLMLog 是模型调用日志记录器，可能为 nil（日志关闭时）。
+	// 各阶段在创建客户端时用 llmlog.Wrap 包一层即可，不需要自己管理文件。
+	LLMLog *llmlog.Recorder
 }
 
 // Stage 是流水线上的一个阶段。
@@ -123,10 +127,24 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 
 	logger := s.opts.Logger.With("task", task.ID)
 
+	// 模型调用日志：默认开启，落在产出目录的 llm/ 下。失败不影响主流程。
+	llmLog := s.openLLMLog(absOut, logger)
+	defer func() {
+		if llmLog != nil {
+			if calls, werr, last := llmLog.Stats(); werr > 0 {
+				logger.Warn("llm 调用日志有写入失败", "calls", calls, "write_errors", werr, "last_error", last)
+			} else {
+				logger.Info("llm 调用日志已记录", "calls", calls, "dir", llmLog.Dir())
+			}
+			_ = llmLog.Close()
+		}
+	}()
+
 	state := &RunState{
 		Task:       task,
 		OutDir:     absOut,
 		StagingDir: absStaging,
+		LLMLog:     llmLog,
 		Log:        logger,
 	}
 
@@ -169,6 +187,39 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 		logger.Warn("写汇总报告失败", "err", err)
 	}
 	return state, nil
+}
+
+// openLLMLog 按配置创建模型调用日志记录器。
+//
+// 日志是「尽力而为」的附属能力：任何初始化失败都只告警并返回 nil，
+// 让流水线继续跑下去。
+func (s *Scheduler) openLLMLog(outDir string, logger *slog.Logger) *llmlog.Recorder {
+	if s.opts.Config == nil {
+		return nil
+	}
+	lc := s.opts.Config.Logging.LLMCalls
+	if !lc.IsEnabled() {
+		logger.Info("llm 调用日志已按配置关闭")
+		return nil
+	}
+	dir := lc.Dir
+	if dir == "" {
+		dir = filepath.Join(outDir, "llm")
+	}
+	rec, err := llmlog.New(llmlog.Options{
+		Enabled:      true,
+		Dir:          dir,
+		FullRequest:  lc.FullRequest,
+		MaxLineBytes: lc.MaxLineBytes,
+		MaxFileMB:    lc.MaxFileMB,
+		Redact:       lc.IsRedact(),
+	})
+	if err != nil {
+		logger.Warn("初始化 llm 调用日志失败，本次不记录", "err", err)
+		return nil
+	}
+	logger.Info("llm 调用日志已开启", "dir", dir, "full_request", lc.FullRequest)
+	return rec
 }
 
 func apiHost(res *config.Resolved) string {

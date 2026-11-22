@@ -19,6 +19,45 @@ type File struct {
 	Roles         map[string]RoleConfig `yaml:"roles"`
 	Agent         AgentConfig           `yaml:"agent"`
 	Tools         ToolsConfig           `yaml:"tools"`
+	Logging       LoggingConfig         `yaml:"logging"`
+}
+
+// LoggingConfig 是日志配置。
+type LoggingConfig struct {
+	LLMCalls LLMCallLogConfig `yaml:"llm_calls"`
+}
+
+// LLMCallLogConfig 是「每次模型调用都落盘」的开关与参数。
+//
+// Enabled 用指针是为了区分「没写」与「写了 false」：没写时默认开启。
+type LLMCallLogConfig struct {
+	Enabled *bool `yaml:"enabled"`
+	// Dir 为空时落在「产出目录/llm」下，跟随任务。
+	Dir string `yaml:"dir"`
+	// FullRequest 为 true 时额外保存完整上下文（体积会大很多）。
+	FullRequest bool `yaml:"full_request"`
+	// MaxLineBytes 是单行上限，超限会裁剪消息体并标注。
+	MaxLineBytes int `yaml:"max_line_bytes"`
+	// MaxFileMB 是单个日志文件的轮转阈值。
+	MaxFileMB int `yaml:"max_file_mb"`
+	// Redact 把疑似密钥的字符串掩码，默认开启。
+	Redact *bool `yaml:"redact"`
+}
+
+// IsEnabled 返回日志是否启用（未配置时默认启用）。
+func (c LLMCallLogConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// IsRedact 返回是否脱敏（未配置时默认开启）。
+func (c LLMCallLogConfig) IsRedact() bool {
+	if c.Redact == nil {
+		return true
+	}
+	return *c.Redact
 }
 
 // Provider 描述一个模型服务商。
@@ -31,6 +70,9 @@ type Provider struct {
 	Model     string       `yaml:"model"`
 	TimeoutS  int          `yaml:"timeout_sec"`
 	Caps      Capabilities `yaml:"capabilities"`
+	// ContextWindowTokens 是该模型的上下文窗口（token）。
+	// 用于推算压缩阈值：不填时按 128k 处理。
+	ContextWindowTokens int `yaml:"context_window_tokens"`
 }
 
 // Capabilities 是服务商能力声明。
@@ -41,11 +83,16 @@ type Capabilities struct {
 }
 
 // WebSearchCap 描述服务商的检索能力。
+//
+// 这里只表达一件事：服务商能否在**对话内**自行检索（即服务端工具）。
+// 「服务商提供的检索接口」（例如 DeepSeek 的 /v1/tools/search）不在这里表达——
+// 那是我们这侧发起的普通 HTTP 调用，由 tools.retrieval.provider 配置。
+// 两者的优先级在 scheduler.buildRetrievalBackends 里统一决定：
+// 服务端工具 → 检索接口 → 自建后端。
 type WebSearchCap struct {
-	Available          bool   `yaml:"available"`
-	Mode               string `yaml:"mode"` // server_tool | search_endpoint | none
-	MaxResults         int    `yaml:"max_results_per_query"`
-	ReturnsPageContent bool   `yaml:"returns_page_content"`
+	ServerTool         bool `yaml:"server_tool"`
+	MaxResults         int  `yaml:"max_results_per_query"`
+	ReturnsPageContent bool `yaml:"returns_page_content"`
 }
 
 // RoleConfig 是某个角色（planner/worker/analyzer）的运行配置。
@@ -60,46 +107,104 @@ type RoleConfig struct {
 
 // AgentConfig 是智能体基类的默认参数。
 type AgentConfig struct {
-	MaxSteps          int     `yaml:"max_steps"`
-	MaxContextChars   int     `yaml:"max_context_chars"`
-	KeepRecentMsgs    int     `yaml:"keep_recent_messages"`
-	MaxRetries        int     `yaml:"max_retries"`
-	ToolTimeoutS      int     `yaml:"tool_timeout_sec"`
-	ToolOutputMaxChar int     `yaml:"tool_output_max_chars"`
-	ParallelToolCalls bool    `yaml:"parallel_tool_calls"`
-	Temperature       float64 `yaml:"temperature"`
+	MaxSteps          int      `yaml:"max_steps"`
+	MaxContextChars   int      `yaml:"max_context_chars"`
+	KeepRecentMsgs    int      `yaml:"keep_recent_messages"`
+	MaxRetries        *int     `yaml:"max_retries"`
+	ToolTimeoutS      int      `yaml:"tool_timeout_sec"`
+	ToolOutputMaxChar int      `yaml:"tool_output_max_chars"`
+	ParallelToolCalls *bool    `yaml:"parallel_tool_calls"`
+	Temperature       *float64 `yaml:"temperature"`
 	// MaxWallClockS 是单次会话的墙钟预算（秒），超时后强制收尾。
 	MaxWallClockS int `yaml:"max_wall_clock_sec"`
+}
+
+// RetriesValue 返回重试次数（未配置时默认 3）。
+// 显式写 0 表示不重试，用指针才能区分「没写」与「写了 0」。
+func (a AgentConfig) RetriesValue() int {
+	if a.MaxRetries == nil {
+		return 3
+	}
+	return *a.MaxRetries
+}
+
+// ParallelEnabled 返回是否并行执行同一轮的多个工具调用（未配置时默认开启）。
+//
+// 用指针是为了尊重显式写的 false：值类型无法区分「没写」与「写了 false」。
+func (a AgentConfig) ParallelEnabled() bool {
+	if a.ParallelToolCalls == nil {
+		return true
+	}
+	return *a.ParallelToolCalls
+}
+
+// TemperatureValue 返回采样温度（未配置时默认 0.2）。
+// 同样用指针，才能让显式写 0（确定性输出）生效。
+func (a AgentConfig) TemperatureValue() float64 {
+	if a.Temperature == nil {
+		return 0.2
+	}
+	return *a.Temperature
 }
 
 // ToolsConfig 是工具层参数。
 type ToolsConfig struct {
 	AllowShellTools bool             `yaml:"allow_shell_tools"`
+	Retrieval       RetrievalConfig  `yaml:"retrieval"`
 	WebSearch       WebSearchToolCfg `yaml:"web_search"`
 	WebFetch        WebFetchCfg      `yaml:"web_fetch"`
 	Download        DownloadCfg      `yaml:"download"`
 	GitClone        GitCloneCfg      `yaml:"git_clone"`
+	Shell           ShellToolCfg     `yaml:"shell"`
 	FS              FSCfg            `yaml:"fs"`
+}
+
+// ShellToolCfg 是兜底 shell 工具的配置。
+//
+// 它是「专用工具覆盖不到时的兜底」：工作目录被限制在项目根内，
+// 破坏性命令会被拦截，子进程拿不到任何 API 密钥。
+type ShellToolCfg struct {
+	Enabled        bool `yaml:"enabled"`
+	TimeoutSec     int  `yaml:"timeout_sec"`
+	MaxOutputBytes int  `yaml:"max_output_bytes"`
+	// PreferBash 在 Windows 上改用 bash。默认用 PowerShell：
+	// 本机 bash 常指向 WSL，工作目录会变成 /mnt/…，与项目根不一致。
+	PreferBash bool `yaml:"prefer_bash"`
+}
+
+// RetrievalConfig 指向一个模型服务商的检索接口（Search / Fetch）。
+//
+// 这是「在我们这侧执行的函数工具」：模型通过 function calling 决定何时检索，
+// 我们的代码发一次 HTTP 拿到结构化结果再回灌。
+// 与「联网工具（服务端工具，由服务商在服务端执行）」是两条不同的路径。
+type RetrievalConfig struct {
+	// Provider 是 providers 里的名字；为空表示不使用服务商检索接口。
+	Provider string `yaml:"provider"`
+	// SearchCount 是每次检索请求的返回条数。
+	SearchCount int `yaml:"search_count"`
+	// SearchNeedContent 让服务端在结果里附带网页正文。默认关闭：
+	// 正文交给 web_fetch 按需取，避免一次检索把上下文撑爆。
+	SearchNeedContent bool `yaml:"search_need_content"`
+	// UseForFetch 为 true 时 web_fetch 优先用服务商抓取，失败回退本地抓取。
+	UseForFetch *bool `yaml:"use_for_fetch"`
+}
+
+// FetchEnabled 返回是否把网页抓取也交给服务商（未配置时默认开启）。
+func (c RetrievalConfig) FetchEnabled() bool {
+	if c.UseForFetch == nil {
+		return true
+	}
+	return *c.UseForFetch
 }
 
 // WebSearchToolCfg 是检索工具的配置。
 type WebSearchToolCfg struct {
-	Preferred CaptureMode `yaml:"preferred"`
 	// BuiltinBackend: searxng | duckduckgo | none
 	BuiltinBackend string `yaml:"builtin_backend"`
 	BaseURL        string `yaml:"base_url"`
-	APIKeyEnv      string `yaml:"api_key_env"`
 	MaxResults     int    `yaml:"max_results"`
 	TimeoutS       int    `yaml:"timeout_sec"`
 }
-
-// CaptureMode 是检索后端偏好。
-type CaptureMode string
-
-const (
-	ModeNative  CaptureMode = "native"
-	ModeBuiltin CaptureMode = "builtin"
-)
 
 // WebFetchCfg 是网页抓取参数。
 type WebFetchCfg struct {
@@ -107,8 +212,18 @@ type WebFetchCfg struct {
 	TimeoutS      int    `yaml:"timeout_sec"`
 	MaxRedirects  int    `yaml:"max_redirects"`
 	UserAgent     string `yaml:"user_agent"`
-	DenyPrivate   bool   `yaml:"deny_private_addresses"`
+	DenyPrivate   *bool  `yaml:"deny_private_addresses"`
 	MaxTotalBytes int64  `yaml:"max_total_bytes"`
+}
+
+// DenyPrivateEnabled 返回是否拒绝内网/回环地址（未配置时默认开启）。
+//
+// 安全开关默认必须是开：漏配时宁可抓不到内网页面，也不能把内网地址发出去。
+func (w WebFetchCfg) DenyPrivateEnabled() bool {
+	if w.DenyPrivate == nil {
+		return true
+	}
+	return *w.DenyPrivate
 }
 
 // DownloadCfg 是制品下载参数。
@@ -155,16 +270,12 @@ func (f *File) applyDefaults() {
 		f.Agent.MaxSteps = 40
 	}
 	if f.Agent.MaxContextChars <= 0 {
-		f.Agent.MaxContextChars = 240000 // 约 60k tokens
+		// 0 表示「按模型上下文窗口自动计算」，见 ContextCharsFor。这里不再给固定值，
+		// 否则换到 1M 窗口的模型时仍会按很小的阈值压缩。
+		f.Agent.MaxContextChars = 0
 	}
 	if f.Agent.KeepRecentMsgs <= 0 {
 		f.Agent.KeepRecentMsgs = 6
-	}
-	if f.Agent.MaxRetries < 0 {
-		f.Agent.MaxRetries = 0
-	}
-	if f.Agent.MaxRetries == 0 {
-		f.Agent.MaxRetries = 3
 	}
 	if f.Agent.ToolTimeoutS <= 0 {
 		f.Agent.ToolTimeoutS = 180
@@ -174,6 +285,12 @@ func (f *File) applyDefaults() {
 	}
 	if f.Agent.MaxWallClockS <= 0 {
 		f.Agent.MaxWallClockS = 300
+	}
+	if f.Logging.LLMCalls.MaxLineBytes <= 0 {
+		f.Logging.LLMCalls.MaxLineBytes = 1 << 20
+	}
+	if f.Logging.LLMCalls.MaxFileMB <= 0 {
+		f.Logging.LLMCalls.MaxFileMB = 64
 	}
 	if f.Tools.WebFetch.MaxBytes <= 0 {
 		f.Tools.WebFetch.MaxBytes = 4 << 20
@@ -189,6 +306,15 @@ func (f *File) applyDefaults() {
 	}
 	if f.Tools.WebSearch.MaxResults <= 0 {
 		f.Tools.WebSearch.MaxResults = 8
+	}
+	if f.Tools.Retrieval.SearchCount <= 0 {
+		f.Tools.Retrieval.SearchCount = f.Tools.WebSearch.MaxResults
+	}
+	if f.Tools.Shell.TimeoutSec <= 0 {
+		f.Tools.Shell.TimeoutSec = 120
+	}
+	if f.Tools.Shell.MaxOutputBytes <= 0 {
+		f.Tools.Shell.MaxOutputBytes = 64 << 10
 	}
 	if f.Tools.WebSearch.TimeoutS <= 0 {
 		f.Tools.WebSearch.TimeoutS = 25
@@ -223,8 +349,8 @@ func (f *File) applyDefaults() {
 	if f.Tools.FS.ListMaxItems <= 0 {
 		f.Tools.FS.ListMaxItems = 400
 	}
-	if f.Agent.ParallelToolCalls == false {
-		f.Agent.ParallelToolCalls = true
+	if f.Tools.GitClone.Depth <= 0 {
+		f.Tools.GitClone.Depth = 1
 	}
 }
 
@@ -265,6 +391,9 @@ func (f *File) validate() error {
 		if f.providerIndex(rc.Provider) < 0 {
 			return fmt.Errorf("角色 %s 绑定了不存在的 provider: %s", role, rc.Provider)
 		}
+	}
+	if rp := f.Tools.Retrieval.Provider; rp != "" && f.providerIndex(rp) < 0 {
+		return fmt.Errorf("tools.retrieval.provider 指向不存在的 provider: %s", rp)
 	}
 	return nil
 }
@@ -309,6 +438,8 @@ type Resolved struct {
 	MaxSteps   int
 	NativeWeb  bool
 	BuiltinWeb bool
+	// MaxContextChars 是角色级覆盖（>0 时生效），否则用 ContextCharsFor 的结果。
+	MaxContextChars int
 }
 
 // Resolve 解析某个角色实际要用的服务商与参数。
@@ -344,14 +475,15 @@ func (f *File) Resolve(role string, overrideProvider, overrideModel, overrideKey
 	if steps <= 0 {
 		steps = f.Agent.MaxSteps
 	}
-	native := rc.AllowNativeWebSearch && p.Caps.WebSearch.Available && p.Caps.WebSearch.Mode == "server_tool"
+	native := rc.AllowNativeWebSearch && p.Caps.WebSearch.ServerTool
 	return &Resolved{
-		Provider:   *p,
-		APIKey:     key,
-		Model:      model,
-		MaxSteps:   steps,
-		NativeWeb:  native,
-		BuiltinWeb: rc.AllowBuiltinWebSearch,
+		Provider:        *p,
+		APIKey:          key,
+		Model:           model,
+		MaxSteps:        steps,
+		NativeWeb:       native,
+		BuiltinWeb:      rc.AllowBuiltinWebSearch,
+		MaxContextChars: rc.MaxContextChars,
 	}, nil
 }
 
@@ -359,4 +491,28 @@ func (f *File) Resolve(role string, overrideProvider, overrideModel, overrideKey
 func (r *Resolved) Summary() string {
 	return fmt.Sprintf("provider=%s model=%s native_web_search=%v builtin_web_search=%v max_steps=%d",
 		r.Provider.Name, r.Model, r.NativeWeb, r.BuiltinWeb, r.MaxSteps)
+}
+
+// ContextCharsFor 计算与某个服务商对应的上下文压缩阈值（字符数）。
+//
+// 优先级：
+//  1. agent.max_context_chars 显式配置（>0 时直接采用，用于手工压测）；
+//  2. 按 provider 声明的上下文窗口换算：约 3 字符/token，只用窗口的 70%，
+//     把余量留给工具输出与本次回复。
+//
+// 之所以不写死一个数：128k 窗口和 1M 窗口用同一个阈值是错的——
+// 前者会在快满时才压缩，后者会在只用了百分之几时就白压一次。
+func (f *File) ContextCharsFor(p Provider) int {
+	if f.Agent.MaxContextChars > 0 {
+		return f.Agent.MaxContextChars
+	}
+	window := p.ContextWindowTokens
+	if window <= 0 {
+		window = 128000
+	}
+	chars := int(float64(window) * 3 * 0.7)
+	if chars < 60000 {
+		chars = 60000
+	}
+	return chars
 }

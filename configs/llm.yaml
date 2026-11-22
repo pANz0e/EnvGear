@@ -12,10 +12,12 @@ providers:
     api_key_env: "DEEPSEEK_API_KEY"
     model: "deepseek-flash"
     timeout_sec: 180
+    context_window_tokens: 128000    # 按你实际选用模型的上限调整
     capabilities:
       web_search:
-        available: false
-        mode: "none"
+        # DeepSeek 的模型内检索叫 deepseek_web_search，形状与 GLM 不同，本项目未实现。
+        # 它的联网能力请走下面的 tools.retrieval（/v1/tools/search 接口）。
+        server_tool: false
       function_calling: true
       long_context: true
 
@@ -25,10 +27,10 @@ providers:
     api_key_env: "GLM_API_KEY"
     model: "glm-4-plus"
     timeout_sec: 180
+    context_window_tokens: 128000
     capabilities:
       web_search:
-        available: true
-        mode: "server_tool"
+        server_tool: true            # 支持在对话内由服务端自行检索
         max_results_per_query: 10
         returns_page_content: true
       function_calling: true
@@ -40,10 +42,10 @@ providers:
     api_key_env: "DASHSCOPE_API_KEY"
     model: "qwen-plus"
     timeout_sec: 180
+    context_window_tokens: 131072
     capabilities:
       web_search:
-        available: false
-        mode: "none"
+        server_tool: false
       function_calling: true
       long_context: true
 
@@ -64,7 +66,9 @@ roles:
 
 agent:
   max_steps: 40
-  max_context_chars: 240000
+  # 0 = 按 provider 的 context_window_tokens 自动计算压缩阈值（约 3 字符/token，用 70% 窗口）。
+  # 只有需要手工压测时才填具体数字覆盖。
+  max_context_chars: 0
   keep_recent_messages: 6
   max_retries: 3
   tool_timeout_sec: 180
@@ -75,11 +79,27 @@ agent:
 
 tools:
   allow_shell_tools: true
+
+  # 服务商检索接口（Search / Fetch）。provider 取上面 providers 里的 name。
+  #
+  # 这是「在我们这侧执行的函数工具」：模型通过 function calling 决定何时检索，
+  # 我们的代码发一次 HTTP 拿结构化结果再回灌。
+  # 与「联网工具（服务端工具，由服务商在服务端执行）」是两条不同的路径：
+  #   - 服务端工具不可控、不能精确计数，只适合 Chatbot；
+  #   - Search / Fetch 接口可控、可计数、可审计，官方推荐 Agent 使用。
+  #
+  # 注意：DeepSeek 的模型内检索叫 deepseek_web_search，与本项目的 server_tool
+  # 实现形状不同，所以 deepseek 的 capabilities.web_search.server_tool 必须为 false。
+  retrieval:
+    provider: "deepseek"        # 空 = 不使用服务商检索接口，回退到 builtin_backend
+    search_count: 8             # 每次检索返回条数（官方范围 1~50）
+    search_need_content: false  # true 时服务端返回正文，会显著增大上下文
+    use_for_fetch: true         # web_fetch 优先用服务商抓取（返回 Markdown），失败回退本地抓取
+
   web_search:
-    preferred: native
-    builtin_backend: duckduckgo
-    base_url: ""
-    max_results: 8
+    builtin_backend: duckduckgo   # searxng | duckduckgo | none
+    base_url: ""                  # builtin_backend=searxng 时必填
+    max_results: 8                # 模型未指定条数时的默认值
     timeout_sec: 25
   web_fetch:
     max_bytes: 4194304
@@ -96,8 +116,25 @@ tools:
     depth: 1
     timeout_sec: 180
     max_repo_mb: 512
+  # 兜底 shell：专用工具覆盖不到时的最后手段
+  # 工作目录限制在项目根内；破坏性命令被拦截；子进程剥离所有 API 密钥
+  shell:
+    enabled: true
+    timeout_sec: 120
+    max_output_bytes: 65536
   fs:
     grep_max_hits: 80
     grep_max_file_mb: 2
     read_max_bytes: 98304
     list_max_items: 400
+
+# 每次模型调用的完整记录（请求增量 + 完整响应 + 未解析字段）
+# 默认开启；产物落在 runs/<任务标识>/llm/calls-*.jsonl
+logging:
+  llm_calls:
+    enabled: true
+    dir: ""                  # 空 = 跟随任务产出目录
+    full_request: false      # true 时额外保存完整上下文，可直接回放（体积大很多）
+    max_line_bytes: 1048576  # 单行上限，超限裁剪消息体并标注
+    max_file_mb: 64          # 单文件轮转阈值
+    redact: true             # 疑似密钥掩码

@@ -59,57 +59,122 @@ func (t *SubAgentTool) Run(ctx context.Context, raw json.RawMessage) (string, er
 	return "【子智能体结论】\n" + out, nil
 }
 
-// ReconOptions 是装配「侦察工具集」的参数。
-type ReconOptions struct {
+// -----------------------------------------------------------------------------
+// 装配
+// -----------------------------------------------------------------------------
+
+// Profile 描述一个智能体需要哪些工具组。
+//
+// 这是「所有 agent 共用同一套装配逻辑」的开关，而不是为某个 agent 写死：
+//   - 规划器用 ReconProfile（读外部世界 + 取物料 + shell 兜底）；
+//   - 将来的 worker 会用执行 profile（容器内 exec、写文件）；
+//   - analyzer 用只读排查 profile。
+//
+// 新增一种智能体时只需声明一个 Profile，不必复制装配代码。
+type Profile struct {
+	Name string
+	// FS 文件系统只读：fs_list / fs_read / fs_grep
+	FS bool
+	// Web 联网：web_search / web_fetch
+	Web bool
+	// Material 物料获取：download / unpack / git_clone
+	Material bool
+	// Shell 兜底：shell
+	Shell bool
+	// Background 后台执行：background_run / background_poll
+	Background bool
+	// SubAgent 子智能体：spawn_subagent
+	SubAgent bool
+}
+
+// ReconProfile 是规划期使用的工具分组。
+//
+// 原则：只读外部世界、只写物料暂存区。shell 作为兜底存在，
+// 用于专用工具覆盖不到的边角检查，并且带有破坏性命令拦截与密钥剥离。
+var ReconProfile = Profile{
+	Name:       "recon",
+	FS:         true,
+	Web:        true,
+	Material:   true,
+	Shell:      true,
+	Background: true,
+	SubAgent:   true,
+}
+
+// Options 是装配参数。
+type Options struct {
 	Env *Env
 	// SearchBackend 为 nil 时 web_search 仍会注册，但调用会返回明确的不可用说明。
 	SearchBackend SearchBackend
+	// SearchDefaultMax 是 web_search 未指定条数时的默认值。
+	SearchDefaultMax int
+	// FetchBackend 为 nil 时 web_fetch 只用本地 HTTP 抓取。
+	FetchBackend Fetcher
 	// NativeSearchNote 在服务商已提供原生检索时给模型一句提示。
 	NativeSearchNote string
+	// Shell 是兜底 shell 工具的配置。
+	Shell ShellOptions
+	// Material 是物料获取工具（download / git_clone）的配置。
+	Material MaterialOptions
 	// Spawner 为 nil 时不注册 spawn_subagent。
 	Spawner Spawner
 }
 
-// ReconResult 是装配结果。
-type ReconResult struct {
+// Result 是装配结果。
+type Result struct {
 	Registry *Registry
 	Runner   *Runner
 }
 
-// NewReconRegistry 装配规划期使用的工具集。
+// Assemble 按 profile 装配工具集。
 //
-// 这里刻意只放「读取世界」的工具：文件系统、网页、物料获取、后台执行、子智能体。
-// 没有任何可以修改环境或执行任意命令的工具，这是规划期的安全边界。
-func NewReconRegistry(opts ReconOptions) *ReconResult {
+// 这里刻意只放「读取世界与准备物料」的工具：没有能修改容器、能改系统配置的入口。
+// 唯一可能产生副作用的 shell 带拦截规则，且只用于兜底。
+func Assemble(profile Profile, opts Options) *Result {
 	env := opts.Env
 	reg := NewRegistry()
 
-	// 文件系统（只读）
-	reg.Add(NewListTool(env))
-	reg.Add(NewReadTool(env))
-	reg.Add(NewGrepTool(env))
-
-	// 联网
-	reg.Add(NewFetchTool(env))
-	reg.Add(NewSearchTool(env, opts.SearchBackend, opts.NativeSearchNote))
-
-	// 物料获取
-	reg.Add(NewDownloadTool(env))
-	reg.Add(NewUnpackTool(env))
-	if env.AllowShell && ToolAvailable("git") {
-		reg.Add(NewGitCloneTool(env))
+	if profile.FS {
+		reg.Add(NewListTool(env))
+		reg.Add(NewReadTool(env))
+		reg.Add(NewGrepTool(env))
 	}
 
-	// 后台执行
-	runner := NewRunner(context.Background(), 5*time.Minute, 4)
-	reg.Add(NewBackgroundRunTool(runner))
-	reg.Add(NewBackgroundPollTool(runner))
-	runner.Bind(reg)
+	if profile.Web {
+		reg.Add(NewFetchTool(env, opts.FetchBackend))
+		reg.Add(NewSearchTool(env, opts.SearchBackend, opts.NativeSearchNote, opts.SearchDefaultMax))
+	}
 
-	// 子智能体
-	if opts.Spawner != nil {
+	if profile.Material {
+		reg.Add(NewDownloadTool(env, opts.Material))
+		reg.Add(NewUnpackTool(env))
+		if env.AllowShell && ToolAvailable("git") {
+			reg.Add(NewGitCloneTool(env, opts.Material))
+		}
+	}
+
+	if profile.Shell && opts.Shell.Enabled {
+		reg.Add(NewShellTool(env, opts.Shell))
+	}
+
+	var runner *Runner
+	if profile.Background {
+		runner = NewRunner(context.Background(), 5*time.Minute, 4)
+		reg.Add(NewBackgroundRunTool(runner))
+		reg.Add(NewBackgroundPollTool(runner))
+	}
+
+	// 子智能体工具需要持有智能体本身，因此注册表先建好、由调用方在建成智能体后补进来。
+	// 这里只保证 profile 请求了才允许补。
+	if profile.SubAgent && opts.Spawner != nil {
 		reg.Add(NewSubAgentTool(opts.Spawner))
 	}
 
-	return &ReconResult{Registry: reg, Runner: runner}
+	if runner != nil {
+		runner.Bind(reg)
+	}
+	return &Result{Registry: reg, Runner: runner}
 }
+
+// AllowsSubAgent 告诉调用方是否需要（以及允许）事后补注册 spawn_subagent。
+func (p Profile) AllowsSubAgent() bool { return p.SubAgent }

@@ -18,6 +18,7 @@ import (
 	"envgear/internal/config"
 	"envgear/internal/contracts"
 	"envgear/internal/llm"
+	"envgear/internal/llmlog"
 	"envgear/internal/planner"
 	"envgear/internal/prompts"
 	"envgear/internal/tools"
@@ -41,33 +42,59 @@ func (s *PlannerStage) Run(ctx context.Context, st *RunState) error {
 	}
 
 	env := s.buildToolEnv(st)
-	backend, backendName := s.buildSearchBackend()
+	backend, backendName, fetcher := s.buildRetrievalBackends()
 
 	nativeNote := ""
 	if s.resolved.NativeWeb {
 		nativeNote = "（服务商已提供原生检索，通常不必调用本工具；仅当原生检索没有返回结果时再用）"
 	}
-	recon := tools.NewReconRegistry(tools.ReconOptions{
+	// 按 profile 装配：规划期只需要「读取外部世界 + 把物料取到暂存区」这一组。
+	recon := tools.Assemble(tools.ReconProfile, tools.Options{
 		Env:              env,
 		SearchBackend:    backend,
+		SearchDefaultMax: s.cfg.Tools.WebSearch.MaxResults,
+		FetchBackend:     fetcher,
 		NativeSearchNote: nativeNote,
+		Shell: tools.ShellOptions{
+			Enabled:        s.cfg.Tools.AllowShellTools && s.cfg.Tools.Shell.Enabled,
+			TimeoutSec:     s.cfg.Tools.Shell.TimeoutSec,
+			MaxOutputBytes: s.cfg.Tools.Shell.MaxOutputBytes,
+			PreferBash:     s.cfg.Tools.Shell.PreferBash,
+		},
+		Material: tools.MaterialOptions{
+			RequireSHA256:      s.cfg.Tools.Download.SHA256Required,
+			GitCloneTimeoutSec: s.cfg.Tools.GitClone.TimeoutS,
+			GitCloneDepth:      s.cfg.Tools.GitClone.Depth,
+			GitCloneMaxRepoMB:  s.cfg.Tools.GitClone.MaxRepoMB,
+		},
 	})
+
+	// 上下文阈值按模型窗口推算，而不是写死一个数：
+	// 1M 窗口的模型不应该在 60k token 时就开始压缩。
+	contextChars := s.cfg.ContextCharsFor(s.resolved.Provider)
+	if s.resolved.MaxContextChars > 0 {
+		contextChars = s.resolved.MaxContextChars // 角色级显式覆盖优先
+	}
+	st.Log.Info("上下文阈值",
+		"chars", contextChars,
+		"provider_window_tokens", s.resolved.Provider.ContextWindowTokens)
 
 	// 先建智能体，再把「派生子智能体」工具补进注册表——
 	// 子智能体工具需要持有智能体本身，因此注册顺序必须如此。
 	ag, err := agent.New(agent.Options{
-		Name:            "planner",
-		Client:          s.buildClient(),
+		Name: "planner",
+		// 用日志装饰器包一层：智能体本身不需要知道日志存在。
+		Client:          llmlog.Wrap(s.buildClient(), st.LLMLog, "planner"),
 		Prompts:         s.prompts,
 		Registry:        recon.Registry,
 		MaxSteps:        s.resolved.MaxSteps,
-		MaxContextChar:  s.cfg.Agent.MaxContextChars,
+		MaxContextChar:  contextChars,
 		KeepRecent:      s.cfg.Agent.KeepRecentMsgs,
-		MaxRetries:      s.cfg.Agent.MaxRetries,
+		MaxRetries:      s.cfg.Agent.RetriesValue(),
 		ToolTimeout:     time.Duration(s.cfg.Agent.ToolTimeoutS) * time.Second,
 		ToolMaxChars:    s.cfg.Agent.ToolOutputMaxChar,
-		ParallelTools:   s.cfg.Agent.ParallelToolCalls,
-		Temperature:     s.cfg.Agent.Temperature,
+		ParallelTools:   s.cfg.Agent.ParallelEnabled(),
+		Temperature:     floatPtr(s.cfg.Agent.TemperatureValue()),
 		NativeWebSearch: s.resolved.NativeWeb,
 		MaxWallClock:    time.Duration(s.cfg.Agent.MaxWallClockS) * time.Second,
 		Logger:          st.Log,
@@ -75,7 +102,9 @@ func (s *PlannerStage) Run(ctx context.Context, st *RunState) error {
 	if err != nil {
 		return fmt.Errorf("创建规划器失败: %w", err)
 	}
-	recon.Registry.Add(tools.NewSubAgentTool(ag))
+	if tools.ReconProfile.AllowsSubAgent() {
+		recon.Registry.Add(tools.NewSubAgentTool(ag))
+	}
 
 	pl := planner.New(ag, s.prompts, st.Log)
 
@@ -180,7 +209,7 @@ func (s *PlannerStage) buildToolEnv(st *RunState) *tools.Env {
 			GrepMaxFileBytes:   int64(wt.FS.GrepMaxFileM) << 20,
 			MaxRedirects:       wt.WebFetch.MaxRedirects,
 			UserAgent:          wt.WebFetch.UserAgent,
-			DenyPrivate:        wt.WebFetch.DenyPrivate,
+			DenyPrivate:        wt.WebFetch.DenyPrivateEnabled(),
 		},
 	}
 }
@@ -212,6 +241,68 @@ func newHTTPClient(maxRedirects, timeoutSec int) *http.Client {
 			ResponseHeaderTimeout: 25 * time.Second,
 			ExpectContinueTimeout: 2 * time.Second,
 		},
+	}
+}
+
+// buildRetrievalBackends 决定 web_search / web_fetch 用哪个后端。
+//
+// 优先级：
+//  1. 服务商原生检索（server_tool，目前只有 GLM 形状）——模型在服务端检索，我们看不到过程；
+//  2. 服务商 Search / Fetch 接口——我们这侧执行的函数工具，可控可计数；
+//  3. 自建后端（SearXNG / DuckDuckGo）+ 本地 HTTP 抓取。
+//
+// 返回值里的 backendName 会写进计划的 recon_summary，用于解释「这份计划建立在哪条检索通道上」。
+func (s *PlannerStage) buildRetrievalBackends() (tools.SearchBackend, string, tools.Fetcher) {
+	ret := s.buildRetrievalClient()
+
+	var fetcher tools.Fetcher
+	if ret != nil && s.cfg.Tools.Retrieval.FetchEnabled() {
+		fetcher = ret
+	}
+
+	if s.resolved.NativeWeb {
+		// 服务端工具优先。自建后端只有在 allow_builtin_web_search 时才注册，
+		// 否则模型无从显式检索（这正是关掉它的用意）。
+		var backend tools.SearchBackend
+		if s.resolved.BuiltinWeb {
+			backend, _ = s.buildSearchBackend()
+		}
+		return backend, "native", fetcher
+	}
+	if ret != nil {
+		return ret, ret.Name(), fetcher
+	}
+	if !s.resolved.BuiltinWeb {
+		return nil, "none", fetcher
+	}
+	backend, name := s.buildSearchBackend()
+	return backend, name, fetcher
+}
+
+// buildRetrievalClient 按配置构造服务商检索客户端。密钥缺失或 provider 不存在时返回 nil，
+// 让上层自然回退到自建后端——检索能力缺失不该让整次规划失败。
+func (s *PlannerStage) buildRetrievalClient() *tools.DeepSeekRetrieval {
+	rc := s.cfg.Tools.Retrieval
+	if rc.Provider == "" {
+		return nil
+	}
+	p, ok := s.cfg.Provider(rc.Provider)
+	if !ok {
+		s.warn("tools.retrieval.provider 指向的 provider 不存在，回退到自建检索", "provider", rc.Provider)
+		return nil
+	}
+	key, err := p.ResolveAPIKey()
+	if err != nil {
+		s.warn("检索接口缺少可用密钥，回退到自建检索", "provider", p.Name, "err", err)
+		return nil
+	}
+	return &tools.DeepSeekRetrieval{
+		BaseURL:     p.BaseURL,
+		APIKey:      key,
+		HTTP:        newHTTPClient(3, 40),
+		Count:       rc.SearchCount,
+		NeedContent: rc.SearchNeedContent,
+		UserAgent:   s.cfg.Tools.WebFetch.UserAgent,
 	}
 }
 
@@ -256,6 +347,8 @@ func (s *PlannerStage) warn(msg string, args ...any) {
 		s.logger.Warn(msg, args...)
 	}
 }
+
+func floatPtr(v float64) *float64 { return &v }
 
 // -----------------------------------------------------------------------------
 // 产物落盘
