@@ -1,0 +1,395 @@
+// Package container 是「控制面」与 docker 打交道的那一层：起容器、建网络、拍快照、回滚、清理。
+//
+// 设计取舍：
+//   - 网络与容器一次性交给 docker compose 编排（网络创建、容器名解析、启动顺序都由它保证），
+//     我们不自己拼 docker run 参数；
+//   - 回滚用「改 compose 里的 image 后 force-recreate 单个 service」的方式，
+//     这样 compose 的元数据（labels）不会丢，也不会变成孤儿容器；
+//   - 快照用 docker commit，标签格式 envgear-<project>-<stage>，任务结束统一清理。
+package container
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Mount 是一个物料挂载。
+type Mount struct {
+	Source   string // 宿主机路径
+	Target   string // 容器内路径
+	ReadOnly bool
+}
+
+// PublishedPort 是端口映射；HostPort 为 0 表示由 docker 随机分配。
+type PublishedPort struct {
+	HostPort      int
+	ContainerPort int
+}
+
+// Service 是一个要运行的容器。
+type Service struct {
+	Name    string
+	Image   string
+	Command []string
+	WorkDir string
+	Env     map[string]string
+	CPUs    float64
+	Memory  string // 形如 "2Gi" / "512Mi" / "1g"
+	Mounts  []Mount
+	Ports   []PublishedPort
+	// DependsOn 是启动顺序依赖（compose 的 depends_on），只保证「先启动」，
+	// 不保证「已就绪」——就绪仍由 ready_probe 判定。
+	DependsOn []string
+}
+
+// Topology 是一次任务的多容器拓扑。
+type Topology struct {
+	Project string
+	// Network 是任务私有网络的逻辑名；实际名会是 <Project>_<Network>。
+	Network  string
+	Services []Service
+}
+
+// ControlPlane 负责容器生命周期。
+type ControlPlane struct {
+	DockerBin string
+	// WorkDir 是写 compose 文件的位置（通常是任务产出目录）。
+	WorkDir string
+}
+
+// NewControlPlane 创建控制面。
+func NewControlPlane(workDir string) *ControlPlane {
+	return &ControlPlane{DockerBin: "docker", WorkDir: workDir}
+}
+
+func (c *ControlPlane) bin() string {
+	if c.DockerBin == "" {
+		return "docker"
+	}
+	return c.DockerBin
+}
+
+// composePath 返回该拓扑的 compose 文件路径。
+func (c *ControlPlane) composePath(topo Topology) string {
+	return filepath.Join(c.WorkDir, "docker-compose.yaml")
+}
+
+// NetworkName 返回实际网络名。
+func NetworkName(topo Topology) string {
+	net := topo.Network
+	if net == "" {
+		net = "tasknet"
+	}
+	return topo.Project + "_" + net
+}
+
+// ContainerName 返回某个服务的实际容器名。
+//
+// 计划里用的是逻辑名（web / victim），实际容器名带任务前缀，
+// 避免两个任务同时跑时容器名撞车（container_name 是全局唯一的）。
+func ContainerName(project, service string) string {
+	return project + "-" + service
+}
+
+// SnapshotTag 返回某个 stage 的快照镜像标签。
+func SnapshotTag(project, stageID string) string {
+	return fmt.Sprintf("envgear-%s-%s", project, stageID)
+}
+
+// -----------------------------------------------------------------------------
+// compose 生成
+// -----------------------------------------------------------------------------
+
+type composeFile struct {
+	Services map[string]composeService `yaml:"services"`
+	Networks map[string]composeNetwork `yaml:"networks"`
+}
+
+type composeService struct {
+	Image         string            `yaml:"image"`
+	ContainerName string            `yaml:"container_name"`
+	Command       []string          `yaml:"command,omitempty"`
+	WorkingDir    string            `yaml:"working_dir,omitempty"`
+	Environment   map[string]string `yaml:"environment,omitempty"`
+	Volumes       []string          `yaml:"volumes,omitempty"`
+	Ports         []string          `yaml:"ports,omitempty"`
+	Networks      []string          `yaml:"networks,omitempty"`
+	CPUs          float64           `yaml:"cpus,omitempty"`
+	MemLimit      string            `yaml:"mem_limit,omitempty"`
+	DependsOn     []string          `yaml:"depends_on,omitempty"`
+}
+
+type composeNetwork struct {
+	Name string `yaml:"name"`
+}
+
+func buildCompose(topo Topology) *composeFile {
+	netKey := topo.Network
+	if netKey == "" {
+		netKey = "tasknet"
+	}
+	f := &composeFile{
+		Services: map[string]composeService{},
+		Networks: map[string]composeNetwork{
+			netKey: {Name: NetworkName(topo)},
+		},
+	}
+
+	for _, s := range topo.Services {
+		svc := composeService{
+			Image:         s.Image,
+			ContainerName: ContainerName(topo.Project, s.Name),
+			Command:       s.Command,
+			WorkingDir:    s.WorkDir,
+			Environment:   s.Env,
+			CPUs:          s.CPUs,
+			MemLimit:      memLimit(s.Memory),
+			Networks:      []string{netKey},
+			DependsOn:     s.DependsOn,
+		}
+		if len(svc.Command) == 0 {
+			// 空壳常驻：容器生命周期与命令生命周期解耦，worker 后续用 exec 在里面干活。
+			svc.Command = []string{"sleep", "infinity"}
+		}
+		for _, m := range s.Mounts {
+			mode := ""
+			if m.ReadOnly {
+				mode = ":ro"
+			}
+			svc.Volumes = append(svc.Volumes, fmt.Sprintf("%s:%s%s", m.Source, m.Target, mode))
+		}
+		for _, p := range s.Ports {
+			if p.ContainerPort <= 0 {
+				continue
+			}
+			if p.HostPort > 0 {
+				svc.Ports = append(svc.Ports, fmt.Sprintf("%d:%d", p.HostPort, p.ContainerPort))
+			} else {
+				// 只写容器端口 = 由 docker 随机分配宿主端口。
+				svc.Ports = append(svc.Ports, fmt.Sprintf("%d", p.ContainerPort))
+			}
+		}
+		f.Services[s.Name] = svc
+	}
+	return f
+}
+
+var memRe = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(gi|mi|ki|g|m|k|gb|mb|kb)?$`)
+
+// memLimit 把计划里的 "2Gi" 之类的写法转成 compose 认的 "2g"。
+func memLimit(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	m := memRe.FindStringSubmatch(v)
+	if m == nil {
+		return v
+	}
+	num := m[1]
+	switch strings.ToLower(m[2]) {
+	case "gi", "g", "gb":
+		return num + "g"
+	case "mi", "m", "mb":
+		return num + "m"
+	case "ki", "k", "kb":
+		return num + "k"
+	default:
+		return num
+	}
+}
+
+// writeCompose 写出 compose 文件。
+func (c *ControlPlane) writeCompose(topo Topology) (string, error) {
+	if err := os.MkdirAll(c.WorkDir, 0o755); err != nil {
+		return "", fmt.Errorf("创建 compose 目录失败: %w", err)
+	}
+	f := buildCompose(topo)
+	raw, err := yaml.Marshal(f)
+	if err != nil {
+		return "", fmt.Errorf("生成 compose 失败: %w", err)
+	}
+	path := c.composePath(topo)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		return "", fmt.Errorf("写 compose 文件失败: %w", err)
+	}
+	return path, nil
+}
+
+// -----------------------------------------------------------------------------
+// 生命周期
+// -----------------------------------------------------------------------------
+
+// Prepare 生成 compose 文件并启动全部容器。
+//
+// 启动完成后容器以 sleep infinity 常驻：worker 后续都用 docker exec 在里面执行，
+// 容器不会因为某条命令结束而退出，重试也不必重建容器。
+func (c *ControlPlane) Prepare(ctx context.Context, topo Topology) error {
+	path, err := c.writeCompose(topo)
+	if err != nil {
+		return err
+	}
+	if _, err := run(ctx, c.bin(), "compose", "-p", topo.Project, "-f", path, "up", "-d", "--remove-orphans"); err != nil {
+		return fmt.Errorf("docker compose up 失败: %w", err)
+	}
+	return nil
+}
+
+// Up 在已存在 compose 文件的情况下重新拉起（回滚后使用）。
+func (c *ControlPlane) Up(ctx context.Context, topo Topology, services ...string) error {
+	path := c.composePath(topo)
+	args := []string{"compose", "-p", topo.Project, "-f", path, "up", "-d", "--remove-orphans"}
+	args = append(args, services...)
+	if _, err := run(ctx, c.bin(), args...); err != nil {
+		return fmt.Errorf("docker compose up 失败: %w", err)
+	}
+	return nil
+}
+
+// Snapshot 把一个容器提交成镜像，用于 stage 级回滚点。
+func (c *ControlPlane) Snapshot(ctx context.Context, containerName, tag string) error {
+	if _, err := run(ctx, c.bin(), "commit", containerName, tag); err != nil {
+		return fmt.Errorf("docker commit %s -> %s 失败: %w", containerName, tag, err)
+	}
+	return nil
+}
+
+// Rollback 把某个服务回滚到指定快照镜像。
+//
+// 做法是改 compose 里的 image 再 force-recreate 单个服务：这样 compose 的元数据不丢，
+// 也不会留下孤儿容器。物料是只读挂载，重建后依然可用。
+func (c *ControlPlane) Rollback(ctx context.Context, topo Topology, service, image string) error {
+	found := false
+	for i := range topo.Services {
+		if topo.Services[i].Name == service {
+			topo.Services[i].Image = image
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("拓扑里没有服务 %s", service)
+	}
+	if _, err := c.writeCompose(topo); err != nil {
+		return err
+	}
+	path := c.composePath(topo)
+	if _, err := run(ctx, c.bin(), "compose", "-p", topo.Project, "-f", path,
+		"up", "-d", "--no-deps", "--force-recreate", service); err != nil {
+		return fmt.Errorf("回滚服务 %s 失败: %w", service, err)
+	}
+	return nil
+}
+
+// Down 停止并删除本次任务的全部容器与网络。
+func (c *ControlPlane) Down(ctx context.Context, topo Topology) error {
+	path := c.composePath(topo)
+	if _, err := os.Stat(path); err != nil {
+		// 没有 compose 文件时按容器名兜底清理。
+		for _, s := range topo.Services {
+			_, _ = run(ctx, c.bin(), "rm", "-f", s.Name)
+		}
+		return nil
+	}
+	if _, err := run(ctx, c.bin(), "compose", "-p", topo.Project, "-f", path, "down", "--volumes", "--remove-orphans"); err != nil {
+		return fmt.Errorf("docker compose down 失败: %w", err)
+	}
+	return nil
+}
+
+// RemoveImages 删除指定的本地镜像（快照）。
+func (c *ControlPlane) RemoveImages(ctx context.Context, tags []string) []string {
+	var failed []string
+	for _, t := range tags {
+		if t == "" {
+			continue
+		}
+		if _, err := run(ctx, c.bin(), "rmi", "-f", t); err != nil {
+			failed = append(failed, t)
+		}
+	}
+	return failed
+}
+
+// Running 判断容器是否在运行。
+func (c *ControlPlane) Running(ctx context.Context, name string) (bool, error) {
+	out, err := run(ctx, c.bin(), "inspect", "-f", "{{.State.Running}}", name)
+	if err != nil {
+		return false, fmt.Errorf("检查容器 %s 失败: %w", name, err)
+	}
+	return strings.TrimSpace(out) == "true", nil
+}
+
+// Available 判断 docker 是否可用。
+func (c *ControlPlane) Available(ctx context.Context) error {
+	if _, err := run(ctx, c.bin(), "version", "--format", "{{.Server.Version}}"); err != nil {
+		return fmt.Errorf("docker 不可用: %w", err)
+	}
+	return nil
+}
+
+// EnsureImage 保证镜像在本地可用。
+//
+// 优先用本地已有镜像；缺失时若配置了镜像加速器，就从加速器拉取再打回原名。
+// 这样计划里可以写标准名（python:3.11-slim），而实际拉取走加速器。
+// 镜像加速器只影响「怎么拿到镜像」，不影响计划内容。
+func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) error {
+	if image == "" {
+		return fmt.Errorf("镜像名为空")
+	}
+	if _, err := run(ctx, c.bin(), "image", "inspect", image); err == nil {
+		return nil // 本地已有
+	}
+	if mirror == "" {
+		return fmt.Errorf("本地没有镜像 %s，且未配置镜像加速器（tools.runtime.image_mirror）", image)
+	}
+
+	mirrorRef := mirrorImageRef(mirror, image)
+	if _, err := run(ctx, c.bin(), "pull", mirrorRef); err != nil {
+		return fmt.Errorf("从加速器拉取 %s 失败: %w", mirrorRef, err)
+	}
+	if mirrorRef != image {
+		if _, err := run(ctx, c.bin(), "tag", mirrorRef, image); err != nil {
+			return fmt.Errorf("把 %s 标记为 %s 失败: %w", mirrorRef, image, err)
+		}
+	}
+	return nil
+}
+
+// mirrorImageRef 把标准镜像名映射成加速器上的引用。
+// 官方镜像（不含 "/"）需要补 library/ 前缀。
+func mirrorImageRef(mirror, image string) string {
+	m := strings.TrimRight(mirror, "/")
+	if strings.Contains(image, "/") {
+		return m + "/" + image
+	}
+	return m + "/library/" + image
+}
+
+// run 执行一条 docker 命令并返回合并输出。
+func run(ctx context.Context, bin string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	out, err := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if err != nil {
+		if text == "" {
+			return text, fmt.Errorf("%s %s 失败: %w", bin, strings.Join(args, " "), err)
+		}
+		return text, fmt.Errorf("%s %s 失败: %w; 输出: %s", bin, strings.Join(args, " "), err, clip(text, 800))
+	}
+	return text, nil
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}

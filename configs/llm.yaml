@@ -12,7 +12,7 @@ providers:
     api_key_env: "DEEPSEEK_API_KEY"
     model: "deepseek-flash"
     timeout_sec: 180
-    context_window_tokens: 128000    # 按你实际选用模型的上限调整
+    context_window_tokens: 1000000    # 按你实际选用模型的上限调整
     capabilities:
       web_search:
         # DeepSeek 的模型内检索叫 deepseek_web_search，形状与 GLM 不同，本项目未实现。
@@ -79,6 +79,16 @@ agent:
 
 tools:
   allow_shell_tools: true
+
+  # 执行期参数：worker 在容器内跑命令、内核跑 stage 探针时使用。
+  runtime:
+    shell_timeout_sec: 600        # worker 一条容器内命令的超时（构建可能很久）
+    shell_summary_bytes: 4000     # 回给 worker 的输出摘要上限；完整输出始终落盘
+    probe_timeout_sec: 60         # 单条 stage 探针的超时（探针应当很快）
+    max_parallel_workers: 4       # 同时执行的容器数上限
+    stage_max_rounds: 3           # 单个 stage 失败后最多重试几轮
+    snapshot_after_stage: true    # 每个 stage 成功后 docker commit 一个回滚点
+    image_mirror: "docker.m.daocloud.io"  # 本地缺镜像时的加速器前缀；留空则只用本地镜像
 
   # 服务商检索接口（Search / Fetch）。provider 取上面 providers 里的 name。
   #

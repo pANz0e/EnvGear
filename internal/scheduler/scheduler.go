@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"envgear/internal/config"
+	"envgear/internal/container"
 	"envgear/internal/contracts"
+	"envgear/internal/exec"
 	"envgear/internal/llmlog"
 	"envgear/internal/preflight"
 	"envgear/internal/prompts"
@@ -32,7 +34,7 @@ type Task struct {
 
 // RunState 在流水线各阶段之间传递状态。
 //
-// 约定：Stage 只通过 RunState 读写共享状态，不互相直接调用。
+// 约定：Phase 只通过 RunState 读写共享状态，不互相直接调用。
 type RunState struct {
 	Task       *Task
 	OutDir     string
@@ -48,13 +50,50 @@ type RunState struct {
 	// LLMLog 是模型调用日志记录器，可能为 nil（日志关闭时）。
 	// 各阶段在创建客户端时用 llmlog.Wrap 包一层即可，不需要自己管理文件。
 	LLMLog *llmlog.Recorder
+
+	// Runner 是容器/宿主机命令执行器，探针与 worker 共用。
+	Runner exec.Runner
+	// Topology 是拓扑准备阶段算出的容器拓扑。
+	Topology *container.Topology
+	// Control 是容器控制面（compose / 快照 / 回滚）。
+	Control *container.ControlPlane
+	// Graph 是执行阶段物化出来的 stage 图。
+	Graph *contracts.StageGraph
+	// ContainerNames 是「计划里的逻辑容器名 → 实际 docker 容器名」的映射。
+	// 计划里写的是 web / victim，实际容器名带任务前缀，避免多任务撞名。
+	ContainerNames map[string]string
+
+	// cfg 是运行配置，阶段内部使用。
+	cfg *config.File
 }
 
-// Stage 是流水线上的一个阶段。
+// ResolveTarget 把计划里的逻辑容器名翻译成实际容器名。
+// "@control" 与空值原样返回（由执行器当作宿主机处理）。
+func (st *RunState) ResolveTarget(target string) string {
+	if target == "" || target == exec.ControlTarget {
+		return exec.ControlTarget
+	}
+	if st != nil && st.ContainerNames != nil {
+		if name, ok := st.ContainerNames[target]; ok && name != "" {
+			return name
+		}
+	}
+	return target
+}
+
+// Timeout 返回探针默认超时，供阶段内部使用。
+func (st *RunState) ProbeTimeout() time.Duration {
+	return probeTimeout(st)
+}
+
+// PipelinePhase 是流水线上的一个阶段（planner / prepare / execute / verify）。
+//
+// 注意区分：这里的 Phase 是**流水线阶段**，与 contracts.Stage（计划里的里程碑）
+// 不是同一个概念。命名刻意分开，避免读代码时混成一个东西。
 //
 // 后续的「拓扑准备」「执行」「验收」都实现这个接口即可挂进来，
 // 不需要修改调度器本体。
-type Stage interface {
+type PipelinePhase interface {
 	Name() string
 	Run(ctx context.Context, st *RunState) error
 }
@@ -70,12 +109,16 @@ type Options struct {
 	PromptsDir     string
 	SkipChecks     bool
 	RequireRuntime bool
+	// Cleanup 为 true 时任务结束（成功或失败）都回收容器与快照镜像。
+	Cleanup bool
+	// PlanFile 非空时跳过规划，直接从磁盘加载计划（便于反复调执行阶段）。
+	PlanFile string
 }
 
 // Scheduler 是调度器。
 type Scheduler struct {
 	opts   Options
-	stages []Stage
+	phases []PipelinePhase
 }
 
 // New 创建调度器并装配默认可用的阶段。
@@ -87,9 +130,17 @@ func New(opts Options) *Scheduler {
 		opts.OutDir = "runs"
 	}
 	s := &Scheduler{opts: opts}
-	// 目前只挂规划阶段；后续阶段在此追加。
-	s.stages = []Stage{
-		&PlannerStage{
+	// 流水线：规划 → 拓扑准备 → 执行。（验收阶段尚未实现）
+	s.phases = []PipelinePhase{
+		&PlannerPhase{
+			cfg:      opts.Config,
+			resolved: opts.Resolved,
+			prompts:  opts.Prompts,
+			logger:   opts.Logger,
+			planFile: opts.PlanFile,
+		},
+		&PreparePhase{},
+		&ExecutePhase{
 			cfg:      opts.Config,
 			resolved: opts.Resolved,
 			prompts:  opts.Prompts,
@@ -100,9 +151,9 @@ func New(opts Options) *Scheduler {
 }
 
 // stages 描述当前流水线，便于日志展示。
-func (s *Scheduler) stageNames() []string {
-	out := make([]string, 0, len(s.stages))
-	for _, st := range s.stages {
+func (s *Scheduler) phaseNames() []string {
+	out := make([]string, 0, len(s.phases))
+	for _, st := range s.phases {
 		out = append(out, st.Name())
 	}
 	return out
@@ -146,6 +197,8 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 		StagingDir: absStaging,
 		LLMLog:     llmLog,
 		Log:        logger,
+		Runner:     exec.NewDockerRunner(),
+		cfg:        s.opts.Config,
 	}
 
 	// ---- 阶段零：环境自检 ----
@@ -169,14 +222,15 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 
 	// ---- 流水线 ----
-	logger.Info("开始流水线", "stages", s.stageNames())
+	logger.Info("开始流水线", "stages", s.phaseNames())
 	start := time.Now()
-	for _, st := range s.stages {
+	for _, st := range s.phases {
 		stageStart := time.Now()
 		logger.Info("进入阶段", "stage", st.Name())
 		if err := st.Run(ctx, state); err != nil {
 			logger.Error("阶段失败", "stage", st.Name(), "err", err)
 			_ = WriteReport(state)
+			s.cleanupContainer(ctx, state, logger)
 			return state, fmt.Errorf("阶段 %s 失败: %w", st.Name(), err)
 		}
 		logger.Info("阶段完成", "stage", st.Name(), "耗时", time.Since(stageStart).Round(time.Millisecond))
@@ -186,7 +240,51 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	if err := WriteReport(state); err != nil {
 		logger.Warn("写汇总报告失败", "err", err)
 	}
+	s.cleanupContainer(ctx, state, logger)
 	return state, nil
+}
+
+// cleanupContainer 按需回收容器与快照镜像。
+//
+// 默认不清理（保留现场便于排查）；传 --cleanup 或计划里写明 remove 时才执行。
+// 成功与失败用两个不同的字段：cleanup.on_success 与 cleanup.on_failure。
+// 这里的顺序很重要：先 down 容器，再删快照镜像，否则镜像还被容器占用。
+func (s *Scheduler) cleanupContainer(ctx context.Context, st *RunState, logger *slog.Logger) {
+	if st == nil || st.Topology == nil || st.Control == nil {
+		return
+	}
+	taskOK := st.Graph != nil && st.Graph.AllPassed()
+	wantCleanup := s.opts.Cleanup
+	if st.Plan != nil {
+		policy := st.Plan.Guide.Cleanup.OnSuccess
+		if !taskOK {
+			policy = st.Plan.Guide.Cleanup.OnFailure
+		}
+		if policy == "remove" {
+			wantCleanup = true
+		}
+	}
+	if !wantCleanup {
+		logger.Info("保留容器与快照（加 --cleanup 可回收）",
+			"project", st.Topology.Project)
+		return
+	}
+
+	logger.Info("回收容器", "project", st.Topology.Project)
+	if err := st.Control.Down(ctx, *st.Topology); err != nil {
+		logger.Warn("回收容器失败", "err", err)
+	}
+	var tags []string
+	if st.Graph != nil {
+		tags = st.Graph.SnapshotPoints()
+	}
+	if len(tags) > 0 {
+		if failed := st.Control.RemoveImages(ctx, tags); len(failed) > 0 {
+			logger.Warn("部分快照镜像删除失败", "images", failed)
+		} else {
+			logger.Info("快照镜像已删除", "count", len(tags))
+		}
+	}
 }
 
 // openLLMLog 按配置创建模型调用日志记录器。

@@ -27,7 +27,7 @@
 # 硬性约束（违反即计划被拒）
 
 1. **计划里不能出现具体 shell 命令。** `action.hint` 是给执行智能体的自然语言方向，不是命令。
-2. **每个 stage 必须有 `probe`，至少一条。** 探针是机器判定的检查（退出码/正则/文件存在），不是主观判断。
+2. **每个 stage 必须有 `probe`，至少一条。** 探针是机器判定的检查（退出码/正则），不是主观判断。
 3. **每个 stage 必须有 `precondition` 字段**（可以是空数组）。它是幂等前置检查，执行前先跑，满足则跳过。
 4. **执行智能体只认容器内路径。** 计划里凡是让执行者使用物料的地方，一律写容器内挂载路径（例如 `/src`），
    **绝对不要写 URL，也不要写宿主机路径。** 来源地址只出现在 `materials[].origin.url`，那是给审计用的。
@@ -35,6 +35,14 @@
 6. `stage.target` 必须是 `targets` 里存在的容器名，或特殊值 `@control`（由控制面在宿主机执行）。
 7. `links` 里声明的端口必须出现在目标容器的 `ports` 里。
 8. 容器镜像必须固定 tag，禁止 `latest`。
+9. **探针命令必须用绝对路径或显式 source。** 探针由内核用独立的 `sh -lc` 执行，
+   **看不到** 执行智能体临时 `export` 的变量。所以：
+   - 要写 `/usr/local/apache2/bin/httpd -v`，不能写 `httpd -v`
+   - 要写 `/usr/local/apache2/bin/apachectl start`，不能写 `apachectl start`
+   - 依赖 `/etc/profile` 之外的 PATH 时，在命令里显式 `source` 或 `export` 后再调用
+10. **同一容器里、互相没有依赖、且都是只读检查的多个动作，必须合成一个 stage 的多条 `probe`，
+    不要拆成多个 stage。** 判断标准很简单：拆开之后，它们之间没有任何一方需要另一方先完成。
+    （反例：把「查 /healthz」和「查 /version」拆成两个 stage 是错的，它们应该是同一个 stage 的两条 probe。）
 
 # 你必须先做的事：侦察
 
@@ -121,6 +129,11 @@
   - 版本：`{"cmd": "/usr/local/apache2/bin/httpd -v", "expect": {"exit_code": 0, "stdout_matches": "2\\.4\\.49"}}`
   - 服务：`{"cmd": "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:80/", "expect": {"stdout_matches": "^200$"}}`
   - 监听：`{"cmd": "ss -lntp | grep -q ':80 '", "expect": {"exit_code": 0}}`
+- **只读检查要合并**：像「服务是否在监听」「/healthz 返回什么」「/version 返回什么」这类互相独立、
+  都不改变环境的检查，应当放在**同一个 stage 的多条 probe** 里，而不是三个 stage。
+  一个 stage 的多条 probe 是「与」关系，全过才算通过，语义上正好合适。
+- 需要额外探测文件是否存在的条件，写成 `"cmd": "test -f /path/x", "expect": {"exit_code": 0}`，
+  不要指望断言里有 `file_exists`（本系统不提供该断言类型）。
 - `expected_phase` 取 `build` / `runtime` / `verify`：装包配置构建算 `build`，起服务算 `runtime`，验证算 `verify`。
 - `action.constraints` 写禁止事项，例如「不要在容器内重新下载源码，物料已在 /src」。
 
@@ -210,7 +223,8 @@
 }
 ```
 
-`expect` 支持的断言只有三种：`exit_code`（整数）、`stdout_matches`（RE2 正则）、`file_exists`（路径）。
+`expect` 支持的断言只有三种：`exit_code`（整数）、`stdout_matches`（RE2 正则）、`stdout_equals`（精确匹配）。
+没有 `file_exists`——需要判断文件是否存在时，把命令写成 `test -f /path` 再看 `exit_code`。
 
 # 最后的自检清单
 
@@ -218,6 +232,8 @@
 
 - [ ] 每个 stage 都有非空 `probe`，且探针能在该阶段结束时真正判定成功。
 - [ ] 每个 stage 都有 `precondition` 字段（哪怕空数组）。
+- [ ] **探针里用的都是绝对路径**（不依赖执行者临时 export 的变量）。
+- [ ] **同一容器里互相无依赖的只读检查已经合并成一个 stage 的多条 probe**，没有拆成多个 stage。
 - [ ] 计划中没有出现任何具体命令，`action.hint` 是描述性的。
 - [ ] 计划中没有出现 URL 或宿主机路径作为执行者的输入路径。
 - [ ] `materials[].staging_path` 来自工具真实返回，`sha256` 是实测值。

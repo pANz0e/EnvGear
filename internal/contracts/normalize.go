@@ -469,9 +469,9 @@ func Validate(p *Plan) Report {
 		r.errf("error", "guide.oracle.expect",
 			"验收必须给出具体期望值，不能只写「返回 200」这类模糊条件")
 	} else if g.Oracle.Expect.ExitCode != nil && *g.Oracle.Expect.ExitCode == 0 &&
-		g.Oracle.Expect.StdoutMatches == "" && g.Oracle.Expect.FileExists == "" {
+		g.Oracle.Expect.StdoutMatches == "" && g.Oracle.Expect.StdoutEquals == "" {
 		r.warnf("guide.oracle.expect",
-			"验收只检查退出码 0，可能产生假阳性；建议再加一条 stdout_matches 或 file_exists")
+			"验收只检查退出码 0，可能产生假阳性；建议再加一条 stdout_matches")
 	}
 	switch g.Oracle.InconclusivePolicy {
 	case "escalate", "replan":

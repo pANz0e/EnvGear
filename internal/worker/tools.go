@@ -1,0 +1,375 @@
+package worker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"envgear/internal/exec"
+	"envgear/internal/tools"
+)
+
+// ShellTool 在 worker 所属的容器内执行命令。
+//
+// 与规划期的 tools.ShellTool 是两回事：
+//   - 那个跑在宿主机，用于侦察，带破坏性命令拦截；
+//   - 这个跑在容器里，用于真正改环境。
+//
+// 容器内命令的输出可能非常长，所以：
+//   - **完整输出落盘**到 OutDir/cmd-NNN/；
+//   - 回给模型的是「退出码 + 头尾摘要 + 全文路径」；
+//   - 模型需要细节时用 read_log / grep_log 按需取，而不是把几万行塞进上下文。
+type ShellTool struct {
+	runner    exec.Runner
+	container string
+	outDir    string
+	timeout   time.Duration
+	summary   int
+
+	mu  sync.Mutex
+	seq int
+
+	// maxCmds/curCmds 是「单个 stage 允许的命令条数」预算，由内核在每个 stage 开始时重置。
+	maxCmds int
+	curCmds int
+}
+
+// NewShellTool 创建容器内 shell 工具。
+func NewShellTool(runner exec.Runner, container, outDir string, timeout time.Duration, summaryBytes int) *ShellTool {
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	if summaryBytes <= 0 {
+		summaryBytes = 4000
+	}
+	return &ShellTool{
+		runner:    runner,
+		container: container,
+		outDir:    outDir,
+		timeout:   timeout,
+		summary:   summaryBytes,
+	}
+}
+
+// BeginStage 在每次派发 stage 前重置命令条数预算。
+//
+// maxCmds <= 0 表示不限制。预算来自计划里的 budget.max_cmds_per_stage，
+// 用于防止模型在一个里程碑里无休止地试命令。
+func (t *ShellTool) BeginStage(maxCmds int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.maxCmds = maxCmds
+	t.curCmds = 0
+}
+
+func (t *ShellTool) Name() string { return "shell" }
+
+// Slow 标记为慢操作：构建/安装可能很久，允许被放到后台。
+func (t *ShellTool) Slow() bool { return true }
+
+func (t *ShellTool) Description() string {
+	return fmt.Sprintf("在容器 %s 内执行一条 shell 命令（sh -lc），返回退出码与头尾摘要。"+
+		"**完整输出会落盘**，摘要不够时用 read_log / grep_log 读全文。"+
+		"命令之间不共享环境变量：需要的话用绝对路径或显式 source。", t.container)
+}
+
+func (t *ShellTool) Schema() string {
+	return `{"type":"object","properties":{` +
+		`"command":{"type":"string","description":"要在容器内执行的命令"},` +
+		`"purpose":{"type":"string","description":"这条命令想达到什么，一句话（便于日志排查）"}},` +
+		`"required":["command"]}`
+}
+
+type shellArgs struct {
+	Command string `json:"command"`
+	Purpose string `json:"purpose"`
+}
+
+func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a shellArgs
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	cmd := strings.TrimSpace(a.Command)
+	if cmd == "" {
+		return "", fmt.Errorf("command 不能为空")
+	}
+
+	t.mu.Lock()
+	if t.maxCmds > 0 && t.curCmds >= t.maxCmds {
+		limit := t.maxCmds
+		t.mu.Unlock()
+		return "", fmt.Errorf("本里程碑的命令条数已达上限 %d 条（budget.max_cmds_per_stage）。"+
+			"请直接基于已有的输出给出结论，把没做完的部分写清楚", limit)
+	}
+	t.seq++
+	t.curCmds++
+	seq := t.seq
+	t.mu.Unlock()
+
+	dir := filepath.Join(t.outDir, fmt.Sprintf("cmd-%03d", seq))
+	res, err := t.runner.Run(ctx, exec.Spec{
+		Target:       t.container,
+		Cmd:          cmd,
+		Timeout:      t.timeout,
+		OutDir:       dir,
+		SummaryBytes: t.summary,
+	})
+	if err != nil {
+		return "", fmt.Errorf("命令无法执行: %w", err)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[shell] container=%s exit=%d duration=%s\n", t.container, res.ExitCode, res.Duration.Round(time.Millisecond))
+	if a.Purpose != "" {
+		fmt.Fprintf(&b, "purpose: %s\n", a.Purpose)
+	}
+	if res.StdoutPath != "" {
+		fmt.Fprintf(&b, "full_log: %s\n", filepath.ToSlash(res.StdoutPath))
+	}
+	if res.TimedOut {
+		fmt.Fprintf(&b, "注意：命令超过 %s 被中止。长时间操作请用 background_run。\n", t.timeout)
+	}
+	b.WriteString("--- 摘要（头尾） ---\n")
+	b.WriteString(res.Summary)
+	if res.Stderr != "" && strings.TrimSpace(res.Stderr) != "" {
+		fmt.Fprintf(&b, "\nstderr 共 %d 字节，完整内容见落盘文件\n", len(res.Stderr))
+	}
+	return b.String(), nil
+}
+
+// -----------------------------------------------------------------------------
+// read_log / grep_log：读宿主侧落盘的完整日志
+// -----------------------------------------------------------------------------
+
+// LogReadTool 按行范围读取落盘日志。
+type LogReadTool struct {
+	root string
+}
+
+// NewLogReadTool 创建 read_log。root 是任务产出目录，路径不允许逃出它。
+func NewLogReadTool(root string) *LogReadTool { return &LogReadTool{root: root} }
+
+func (t *LogReadTool) Name() string { return "read_log" }
+func (t *LogReadTool) Slow() bool   { return false }
+
+func (t *LogReadTool) Description() string {
+	return "读取落盘日志的指定行区间（例如 shell 返回的 full_log 路径）。" +
+		"用于查看被摘要截断的中间部分，避免把整份日志塞进上下文。"
+}
+
+func (t *LogReadTool) Schema() string {
+	return `{"type":"object","properties":{` +
+		`"path":{"type":"string","description":"日志文件路径（用 shell 返回的 full_log）"},` +
+		`"offset":{"type":"integer","description":"起始行号，从 1 开始，默认 1"},` +
+		`"limit":{"type":"integer","description":"最多读取行数，默认 120，上限 500"}},` +
+		`"required":["path"]}`
+}
+
+type readLogArgs struct {
+	Path   string `json:"path"`
+	Offset int    `json:"offset"`
+	Limit  int    `json:"limit"`
+}
+
+func (t *LogReadTool) Run(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a readLogArgs
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	path, err := underRoot(t.root, a.Path)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("打开日志失败: %w", err)
+	}
+	defer f.Close()
+
+	offset := a.Offset
+	if offset <= 0 {
+		offset = 1
+	}
+	limit := a.Limit
+	if limit <= 0 {
+		limit = 120
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	var b strings.Builder
+	line, written := 0, 0
+	for sc.Scan() {
+		line++
+		if line < offset {
+			continue
+		}
+		if written >= limit {
+			break
+		}
+		fmt.Fprintf(&b, "%6d\t%s\n", line, sc.Text())
+		written++
+	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("读取日志失败: %w", err)
+	}
+	if written == 0 {
+		return fmt.Sprintf("（从第 %d 行起没有内容，文件共 %d 行）", offset, line), nil
+	}
+	fmt.Fprintf(&b, "...（本次返回第 %d-%d 行）\n", offset, offset+written-1)
+	return b.String(), nil
+}
+
+// LogGrepTool 在落盘日志里按正则检索。
+type LogGrepTool struct {
+	root string
+}
+
+// NewLogGrepTool 创建 grep_log。
+func NewLogGrepTool(root string) *LogGrepTool { return &LogGrepTool{root: root} }
+
+func (t *LogGrepTool) Name() string { return "grep_log" }
+func (t *LogGrepTool) Slow() bool   { return false }
+
+func (t *LogGrepTool) Description() string {
+	return "在落盘日志里按正则检索，返回命中行（带行号）。" +
+		"比 read_log 更适合在几万行输出里定位错误。"
+}
+
+func (t *LogGrepTool) Schema() string {
+	return `{"type":"object","properties":{` +
+		`"path":{"type":"string","description":"日志文件路径"},` +
+		`"pattern":{"type":"string","description":"RE2 正则，例如 error|failed|not found"},` +
+		`"max_hits":{"type":"integer","description":"最多返回命中行数，默认 40"}},` +
+		`"required":["path","pattern"]}`
+}
+
+type grepLogArgs struct {
+	Path    string `json:"path"`
+	Pattern string `json:"pattern"`
+	MaxHits int    `json:"max_hits"`
+}
+
+func (t *LogGrepTool) Run(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a grepLogArgs
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(a.Pattern) == "" {
+		return "", fmt.Errorf("pattern 不能为空")
+	}
+	re, err := regexp.Compile(a.Pattern)
+	if err != nil {
+		return "", fmt.Errorf("正则非法: %w", err)
+	}
+	path, err := underRoot(t.root, a.Path)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("打开日志失败: %w", err)
+	}
+	defer f.Close()
+
+	maxHits := a.MaxHits
+	if maxHits <= 0 {
+		maxHits = 40
+	}
+	if maxHits > 200 {
+		maxHits = 200
+	}
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	var b strings.Builder
+	line, hits := 0, 0
+	for sc.Scan() {
+		if ctx.Err() != nil {
+			break
+		}
+		line++
+		text := sc.Text()
+		if !re.MatchString(text) {
+			continue
+		}
+		if len(text) > 400 {
+			text = text[:400] + "…"
+		}
+		fmt.Fprintf(&b, "%6d\t%s\n", line, text)
+		hits++
+		if hits >= maxHits {
+			fmt.Fprintf(&b, "...（达到 %d 条上限）\n", maxHits)
+			break
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("读取日志失败: %w", err)
+	}
+	if hits == 0 {
+		return fmt.Sprintf("（在 %d 行里未命中 /%s/）", line, a.Pattern), nil
+	}
+	return b.String(), nil
+}
+
+// -----------------------------------------------------------------------------
+// 组装
+// -----------------------------------------------------------------------------
+
+// AssembleRegistry 装配 worker 专用的工具集。
+//
+// 只有三个工具，且都围绕「在容器里干活」：
+// shell 执行、read_log 看全文、grep_log 定位错误。
+// 没有联网、没有物料获取——那些是规划期的职责，worker 不该重下源码。
+func AssembleRegistry(shell *ShellTool, evidenceRoot string) *tools.Registry {
+	reg := tools.NewRegistry()
+	reg.Add(shell)
+	reg.Add(NewLogReadTool(evidenceRoot))
+	reg.Add(NewLogGrepTool(evidenceRoot))
+	return reg
+}
+
+func decodeArgs(raw json.RawMessage, v any) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		raw = json.RawMessage("{}")
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return fmt.Errorf("参数解析失败（应为 JSON 对象）: %w; 原文=%s", err, string(raw))
+	}
+	return nil
+}
+
+// underRoot 把路径限制在 root 之内，阻止读任意文件。
+func underRoot(root, p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("path 不能为空")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("解析根目录失败: %w", err)
+	}
+	abs := p
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(rootAbs, abs)
+	}
+	abs, err = filepath.Abs(abs)
+	if err != nil {
+		return "", fmt.Errorf("解析路径失败: %w", err)
+	}
+	rel, err := filepath.Rel(rootAbs, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("路径越界（只能读 %s 之内）: %s", rootAbs, p)
+	}
+	return abs, nil
+}

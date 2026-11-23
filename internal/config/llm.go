@@ -150,6 +150,7 @@ func (a AgentConfig) TemperatureValue() float64 {
 // ToolsConfig 是工具层参数。
 type ToolsConfig struct {
 	AllowShellTools bool             `yaml:"allow_shell_tools"`
+	Runtime         RuntimeCfg       `yaml:"runtime"`
 	Retrieval       RetrievalConfig  `yaml:"retrieval"`
 	WebSearch       WebSearchToolCfg `yaml:"web_search"`
 	WebFetch        WebFetchCfg      `yaml:"web_fetch"`
@@ -157,6 +158,36 @@ type ToolsConfig struct {
 	GitClone        GitCloneCfg      `yaml:"git_clone"`
 	Shell           ShellToolCfg     `yaml:"shell"`
 	FS              FSCfg            `yaml:"fs"`
+}
+
+// RuntimeCfg 是「执行期」参数：容器内 shell、探针、并发与修复轮次。
+//
+// 与 tools.shell 的区别：tools.shell 是规划期跑在宿主机上的兜底工具；
+// 这里的参数是 worker 在容器内执行命令、以及内核跑 stage 探针时用的。
+type RuntimeCfg struct {
+	// ShellTimeoutSec 是 worker 在容器内一条命令的超时（构建可能很久）。
+	ShellTimeoutSec int `yaml:"shell_timeout_sec"`
+	// ShellSummaryBytes 是回给 worker 的命令输出摘要上限（完整输出仍会落盘）。
+	ShellSummaryBytes int `yaml:"shell_summary_bytes"`
+	// ProbeTimeoutSec 是单条 stage 探针的超时。探针应当很快，不该和构建共用超时。
+	ProbeTimeoutSec int `yaml:"probe_timeout_sec"`
+	// MaxParallelWorkers 是同时执行的容器数上限。
+	MaxParallelWorkers int `yaml:"max_parallel_workers"`
+	// StageMaxRounds 是单个 stage 允许的修复轮次上限（失败后重试的次数）。
+	StageMaxRounds int `yaml:"stage_max_rounds"`
+	// SnapshotAfterStage 为 true 时每个 stage 成功后 docker commit 一次。
+	SnapshotAfterStage *bool `yaml:"snapshot_after_stage"`
+	// ImageMirror 是镜像加速器前缀（例如 docker.m.daocloud.io）。
+	// 本地没有镜像时先从这里拉取再打回标准名；留空则只用本地镜像。
+	ImageMirror string `yaml:"image_mirror"`
+}
+
+// SnapshotEnabled 返回是否在 stage 成功后拍快照（未配置时默认开启）。
+func (r RuntimeCfg) SnapshotEnabled() bool {
+	if r.SnapshotAfterStage == nil {
+		return true
+	}
+	return *r.SnapshotAfterStage
 }
 
 // ShellToolCfg 是兜底 shell 工具的配置。
@@ -336,6 +367,21 @@ func (f *File) applyDefaults() {
 	}
 	if f.Tools.GitClone.MaxRepoMB <= 0 {
 		f.Tools.GitClone.MaxRepoMB = 512
+	}
+	if f.Tools.Runtime.ShellTimeoutSec <= 0 {
+		f.Tools.Runtime.ShellTimeoutSec = 600
+	}
+	if f.Tools.Runtime.ShellSummaryBytes <= 0 {
+		f.Tools.Runtime.ShellSummaryBytes = 4000
+	}
+	if f.Tools.Runtime.ProbeTimeoutSec <= 0 {
+		f.Tools.Runtime.ProbeTimeoutSec = 60
+	}
+	if f.Tools.Runtime.MaxParallelWorkers <= 0 {
+		f.Tools.Runtime.MaxParallelWorkers = 4
+	}
+	if f.Tools.Runtime.StageMaxRounds <= 0 {
+		f.Tools.Runtime.StageMaxRounds = 3
 	}
 	if f.Tools.FS.GrepMaxHits <= 0 {
 		f.Tools.FS.GrepMaxHits = 80

@@ -67,20 +67,59 @@ EnvGear/
 ├── prompts/               系统提示词（整体维护，按需加载，可被磁盘覆盖）
 │   ├── planner.system.md
 │   ├── planner.repair.md
+│   ├── worker.system.md
 │   └── shared/{subagent,compaction}.system.md
 ├── internal/
-│   ├── agent/             智能体基类：对话循环、压缩、重试、后台、子智能体
+│   ├── agent/             智能体基类：对话循环、压缩、重试、后台、子智能体、长会话历史
 │   ├── config/            配置加载与角色解析
-│   ├── contracts/         计划数据结构 + 缺省值物化 + 校验
+│   ├── container/         控制面：compose 编排、镜像加速、快照（docker commit）、回滚、回收
+│   ├── contracts/         计划数据结构 + 物化 + 校验 + StageGraph（DAG 状态机）
+│   ├── exec/              执行原语：容器内/宿主机跑命令 + 断言求值
 │   ├── llm/               模型客户端（OpenAI 兼容协议）
 │   ├── llmlog/            模型调用日志（Client 装饰器 + JSONL 记录器）
 │   ├── planner/           规划器
 │   ├── preflight/         环境自检
 │   ├── prompts/           提示词加载器（内嵌 + 磁盘覆盖）
-│   ├── scheduler/         调度器与流水线阶段
-│   └── tools/             工具层：文件系统、联网、物料获取、后台执行
+│   ├── scheduler/         调度器 + 流水线阶段（planner / prepare / execute）
+│   ├── tools/             规划期工具层：文件系统、联网、物料获取、后台执行
+│   └── worker/            执行智能体：容器内 shell + 读落盘日志
 └── testdata/              调试用样例项目
 ```
+
+## 流水线
+
+```
+planner  →  prepare  →  execute  →  （verify 待实现）
+   ↓          ↓            ↓
+ 产物计划   起容器+挂物料   DAG 派发 + 容器探针
+```
+
+### prepare：拓扑准备
+
+1. 本地缺镜像时按 `tools.runtime.image_mirror` 从加速器拉取，再打回标准名
+2. 生成 compose 文件（网络、容器、物料只读挂载、端口发布）并 `compose up -d`
+3. 校验容器在跑 + 跑 `ready_probe`
+4. 校验每份物料的挂载（`materials[].verify`，在容器内用容器内路径执行）
+
+容器名会带任务前缀（`<project>-<service>`），避免两个任务重名。
+
+### execute：DAG 派发
+
+- 计划里的 `stages` 物化成 **DAG**：补反向边、算稳定拓扑序、维护节点状态
+- **一个容器一个 worker 长会话，同容器串行；跨容器并行**（受 `max_parallel_workers` 约束）
+- 节点就绪 = 直接前驱全部 `passed`/`skipped`（不做传递闭包）
+- 前置检查全过 → 整段 `skipped`，下游照常推进
+- worker 干完 → **内核跑探针**（`sh -lc`，绝对路径）→ 全过才算 `passed`，并 `docker commit` 一个快照
+- 探针失败 → 把**实测失败原因**附给同一个会话重试，最多 `stage_max_rounds` 轮 → 仍失败则 `blocked` 并沿依赖链传播
+
+### worker：容器内执行
+
+- 工具只有三个：`shell`（容器内执行）、`read_log`、`grep_log`
+- 命令**完整输出落盘**到 `runs/<task>/stages/<container>/cmd-NNN/`，回给模型的只有「退出码 + 头尾摘要 + 全文路径」
+- 长日志不占上下文：模型用 `grep_log` 定位、`read_log` 看指定行区间
+- **长会话**：`agent.Run` 支持传入历史，worker 跨 stage 复用同一份对话，所以它记得前面装过什么、踩过什么坑
+- 没有联网/物料工具——需要的东西规划期已挂载进来，worker 不该重下源码
+
 
 ## 关键设计
 

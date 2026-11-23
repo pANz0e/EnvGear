@@ -28,18 +28,20 @@ import (
 
 // Options 是智能体的构造参数。
 type Options struct {
-	Name            string
-	Client          llm.Client
-	Prompts         *prompts.Loader
-	Registry        *tools.Registry
-	MaxSteps        int
-	MaxContextChar  int
-	KeepRecent      int
-	MaxRetries      int
-	ToolTimeout     time.Duration
-	ToolMaxChars    int
-	ParallelTools   bool
-	Temperature     float64
+	Name           string
+	Client         llm.Client
+	Prompts        *prompts.Loader
+	Registry       *tools.Registry
+	MaxSteps       int
+	MaxContextChar int
+	KeepRecent     int
+	MaxRetries     int
+	ToolTimeout    time.Duration
+	ToolMaxChars   int
+	ParallelTools  bool
+	// Temperature 用指针，才能区分「没设置」与「显式设为 0」。
+	// 0 是合法且有意义的值（确定性输出），不能被默认值悄悄覆盖。
+	Temperature     *float64
 	MaxTokens       int
 	NativeWebSearch bool
 	// MaxWallClock 是整次会话的墙钟预算，超时后强制收尾。0 表示不限制。
@@ -55,6 +57,26 @@ type Input struct {
 	PromptVars map[string]string
 	// User 是用户消息。
 	User string
+	// History 是同一会话此前的消息（**不含** system 消息）。
+	//
+	// 传进来就实现「一个容器一个长会话 worker」：worker 跨多个 stage 复用同一份历史，
+	// 因此知道前面装过什么、踩过什么坑。
+	// 系统提示词每次由 PromptName 重新渲染并置于最前，所以这里不要包含 system 消息。
+	History []llm.Message
+}
+
+// History 返回本轮的会话历史（去掉开头的 system 消息），可直接用于下一次 Run 的 History。
+func (r *Result) History() []llm.Message {
+	if r == nil || len(r.Messages) == 0 {
+		return nil
+	}
+	i := 0
+	for i < len(r.Messages) && r.Messages[i].Role == llm.RoleSystem {
+		i++
+	}
+	out := make([]llm.Message, len(r.Messages)-i)
+	copy(out, r.Messages[i:])
+	return out
 }
 
 // ToolRecord 记录一次工具调用，用于转录与调试。
@@ -112,8 +134,9 @@ func New(opts Options) (*Agent, error) {
 	if opts.ToolMaxChars <= 0 {
 		opts.ToolMaxChars = 24000
 	}
-	if opts.Temperature == 0 {
-		opts.Temperature = 0.2
+	if opts.Temperature == nil {
+		def := 0.2
+		opts.Temperature = &def
 	}
 	logger := opts.Logger
 	if logger == nil {
@@ -139,10 +162,11 @@ func (a *Agent) Run(ctx context.Context, in Input) (*Result, error) {
 	}
 
 	res := &Result{}
-	msgs := []llm.Message{
-		{Role: llm.RoleSystem, Content: systemPrompt},
-		{Role: llm.RoleUser, Content: in.User},
-	}
+	// 系统提示词固定在最前，历史居中，本轮输入在最后 —— 稳定的前缀更利于命中缓存。
+	msgs := make([]llm.Message, 0, len(in.History)+2)
+	msgs = append(msgs, llm.Message{Role: llm.RoleSystem, Content: systemPrompt})
+	msgs = append(msgs, in.History...)
+	msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: in.User})
 
 	// agent loop start
 	steps := 0
@@ -281,7 +305,7 @@ func allFailed(records []ToolRecord) bool {
 func (a *Agent) chat(ctx context.Context, msgs []llm.Message, withTools bool) (*llm.ChatResponse, error) {
 	req := llm.ChatRequest{
 		Messages:        msgs,
-		Temperature:     a.opts.Temperature,
+		Temperature:     *a.opts.Temperature,
 		MaxTokens:       a.opts.MaxTokens,
 		NativeWebSearch: a.opts.NativeWebSearch,
 	}

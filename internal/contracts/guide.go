@@ -241,19 +241,23 @@ type Probe struct {
 	Soft   bool   `json:"soft" yaml:"soft"`
 }
 
-// Expect 是断言。用指针区分钟点「没写」与「写了 0」。
+// Expect 是断言。用指针区分「没写」与「写了 0」。
+//
+// 只保留三种能直接从「一次执行的观测」求值的断言：
+// exit_code、stdout_matches、stdout_equals。
+// 「文件是否存在」这类需要额外探测的条件请直接写成 cmd: test -f /path，
+// 不要为断言类型引入第二套执行机制。
 type Expect struct {
 	ExitCode      *int   `json:"exit_code,omitempty" yaml:"exit_code,omitempty"`
 	StdoutMatches string `json:"stdout_matches,omitempty" yaml:"stdout_matches,omitempty"`
 	StdoutEquals  string `json:"stdout_equals,omitempty" yaml:"stdout_equals,omitempty"`
-	FileExists    string `json:"file_exists,omitempty" yaml:"file_exists,omitempty"`
 	NotTriggered  *bool  `json:"not_triggered,omitempty" yaml:"not_triggered,omitempty"`
 }
 
 // IsEmpty 判断断言是否为空。
 func (e Expect) IsEmpty() bool {
 	return e.ExitCode == nil && e.StdoutMatches == "" && e.StdoutEquals == "" &&
-		e.FileExists == "" && e.NotTriggered == nil
+		e.NotTriggered == nil
 }
 
 // Oracle 是任务级验收。
@@ -288,10 +292,13 @@ type NegativeCheck struct {
 }
 
 // Cleanup 是回收策略。
+//
+// SnapshotAfterStage 用指针：nil 表示「计划没意见，按运行侧配置走」，
+// 显式 true/false 才覆盖配置。值类型无法区分这两者。
 type Cleanup struct {
 	OnSuccess          string `json:"on_success" yaml:"on_success"`
 	OnFailure          string `json:"on_failure" yaml:"on_failure"`
-	SnapshotAfterStage bool   `json:"snapshot_after_stage" yaml:"snapshot_after_stage"`
+	SnapshotAfterStage *bool  `json:"snapshot_after_stage,omitempty" yaml:"snapshot_after_stage,omitempty"`
 	SnapshotKeep       int    `json:"snapshot_keep" yaml:"snapshot_keep"`
 }
 

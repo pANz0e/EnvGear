@@ -24,21 +24,27 @@ import (
 	"envgear/internal/tools"
 )
 
-// PlannerStage 是流水线的第一个阶段：跑规划器，产出计划。
-type PlannerStage struct {
+// PlannerPhase 是流水线的第一个阶段：跑规划器，产出计划。
+type PlannerPhase struct {
 	cfg      *config.File
 	resolved *config.Resolved
 	prompts  *prompts.Loader
 	logger   *slog.Logger
+	// planFile 非空时直接加载磁盘上的计划，跳过模型调用。
+	// 用于反复调执行阶段时省掉重复规划的开销。
+	planFile string
 }
 
 // Name 返回阶段名。
-func (s *PlannerStage) Name() string { return "planner" }
+func (s *PlannerPhase) Name() string { return "planner" }
 
 // Run 执行规划。
-func (s *PlannerStage) Run(ctx context.Context, st *RunState) error {
+func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 	if s.cfg == nil || s.resolved == nil {
 		return fmt.Errorf("调度器缺少模型配置")
+	}
+	if s.planFile != "" {
+		return s.loadPlan(st)
 	}
 
 	env := s.buildToolEnv(st)
@@ -173,21 +179,38 @@ func (s *PlannerStage) Run(ctx context.Context, st *RunState) error {
 	return nil
 }
 
-func (s *PlannerStage) buildClient() llm.Client {
-	p := s.resolved.Provider
-	return llm.NewOpenAI(llm.OpenAIOptions{
-		Name:               p.Name,
-		BaseURL:            p.BaseURL,
-		APIKey:             s.resolved.APIKey,
-		Model:              s.resolved.Model,
-		Timeout:            time.Duration(p.TimeoutS) * time.Second,
-		NativeWebSearch:    s.resolved.NativeWeb,
-		ReturnsPageContent: p.Caps.WebSearch.ReturnsPageContent,
-		UserAgent:          s.cfg.Tools.WebFetch.UserAgent,
-	})
+// loadPlan 从磁盘加载一份已有计划，跳过模型调用。
+func (s *PlannerPhase) loadPlan(st *RunState) error {
+	raw, err := os.ReadFile(s.planFile)
+	if err != nil {
+		return fmt.Errorf("读取计划文件失败: %w", err)
+	}
+	var plan contracts.Plan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		return fmt.Errorf("解析计划文件失败: %w", err)
+	}
+	contracts.Normalize(&plan)
+	report := contracts.Validate(&plan)
+	st.Plan = &plan
+	st.Decision = plan.Decision
+	for _, w := range report.Warnings() {
+		st.PlanWarnings = append(st.PlanWarnings, w.String())
+	}
+	if report.HasError() {
+		return fmt.Errorf("计划文件未通过校验:\n%s", report.Render())
+	}
+	st.Log.Info("已从磁盘加载计划（跳过模型规划）",
+		"file", s.planFile,
+		"stages", len(plan.Guide.Stages),
+		"targets", len(plan.Guide.Targets))
+	return nil
 }
 
-func (s *PlannerStage) buildToolEnv(st *RunState) *tools.Env {
+func (s *PlannerPhase) buildClient() llm.Client {
+	return newLLMClient(s.cfg, s.resolved)
+}
+
+func (s *PlannerPhase) buildToolEnv(st *RunState) *tools.Env {
 	root := st.Task.SourceDir
 	if root == "" {
 		root = st.OutDir
@@ -252,7 +275,7 @@ func newHTTPClient(maxRedirects, timeoutSec int) *http.Client {
 //  3. 自建后端（SearXNG / DuckDuckGo）+ 本地 HTTP 抓取。
 //
 // 返回值里的 backendName 会写进计划的 recon_summary，用于解释「这份计划建立在哪条检索通道上」。
-func (s *PlannerStage) buildRetrievalBackends() (tools.SearchBackend, string, tools.Fetcher) {
+func (s *PlannerPhase) buildRetrievalBackends() (tools.SearchBackend, string, tools.Fetcher) {
 	ret := s.buildRetrievalClient()
 
 	var fetcher tools.Fetcher
@@ -281,7 +304,7 @@ func (s *PlannerStage) buildRetrievalBackends() (tools.SearchBackend, string, to
 
 // buildRetrievalClient 按配置构造服务商检索客户端。密钥缺失或 provider 不存在时返回 nil，
 // 让上层自然回退到自建后端——检索能力缺失不该让整次规划失败。
-func (s *PlannerStage) buildRetrievalClient() *tools.DeepSeekRetrieval {
+func (s *PlannerPhase) buildRetrievalClient() *tools.DeepSeekRetrieval {
 	rc := s.cfg.Tools.Retrieval
 	if rc.Provider == "" {
 		return nil
@@ -311,7 +334,7 @@ func (s *PlannerStage) buildRetrievalClient() *tools.DeepSeekRetrieval {
 // 服务商原生检索在 llm 层生效（请求里带上服务端工具），
 // 这里的后端是「模型主动调用 web_search 工具」时的实现，
 // 同时也是原生检索不可用时的降级通道。
-func (s *PlannerStage) buildSearchBackend() (tools.SearchBackend, string) {
+func (s *PlannerPhase) buildSearchBackend() (tools.SearchBackend, string) {
 	ws := s.cfg.Tools.WebSearch
 	httpClient := newHTTPClient(5, ws.TimeoutS)
 
@@ -342,7 +365,7 @@ func (s *PlannerStage) buildSearchBackend() (tools.SearchBackend, string) {
 	return backend, name
 }
 
-func (s *PlannerStage) warn(msg string, args ...any) {
+func (s *PlannerPhase) warn(msg string, args ...any) {
 	if s.logger != nil {
 		s.logger.Warn(msg, args...)
 	}
@@ -354,7 +377,7 @@ func floatPtr(v float64) *float64 { return &v }
 // 产物落盘
 // -----------------------------------------------------------------------------
 
-func (s *PlannerStage) writeArtifacts(st *RunState, res *planner.Result) error {
+func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 	dir := st.OutDir
 
 	if err := writeJSON(filepath.Join(dir, "input.json"), st.Task); err != nil {
@@ -391,6 +414,15 @@ func WriteReport(st *RunState) error {
 	b.WriteString("# 规划结果\n\n")
 	b.WriteString(fmt.Sprintf("- 任务标识：%s\n", st.Task.ID))
 	if st.Plan != nil {
+		if st.Plan.PlanID != "" {
+			b.WriteString(fmt.Sprintf("- 计划标识：%s（第 %d 版）\n", st.Plan.PlanID, st.Plan.Revision))
+		}
+		if summary := strings.TrimSpace(st.Plan.Guide.Task.Summary); summary != "" {
+			b.WriteString(fmt.Sprintf("- 任务摘要：%s\n", summary))
+		}
+		if hint := strings.TrimSpace(st.Plan.Guide.Task.Inputs.RunHint); hint != "" {
+			b.WriteString(fmt.Sprintf("- 运行方式：%s\n", hint))
+		}
 		b.WriteString(fmt.Sprintf("- 处置建议：%s\n", st.Plan.Decision))
 		if st.Plan.DecisionReason != "" {
 			b.WriteString(fmt.Sprintf("- 理由：%s\n", st.Plan.DecisionReason))
@@ -441,11 +473,34 @@ func WriteReport(st *RunState) error {
 			}
 			b.WriteString("\n")
 		}
+
+		// 执行完之后才有图状态；把每个节点的最终状态与快照落进报告。
+		if st.Graph != nil {
+			done, total := st.Graph.Progress()
+			b.WriteString("\n## 执行结果\n\n")
+			b.WriteString(fmt.Sprintf("- 已完成：%d/%d\n\n", done, total))
+			b.WriteString("| 里程碑 | 容器 | 状态 | 轮次 | 快照 |\n|---|---|---|---|---|\n")
+			for _, n := range st.Graph.Nodes() {
+				b.WriteString(fmt.Sprintf("| %s | %s | %s | %d | %s |\n",
+					n.Stage.ID, n.Stage.Target, n.State, n.Round, orDash(n.Snapshot)))
+			}
+			if failed := st.Graph.ByState(contracts.NodeBlocked); len(failed) > 0 {
+				b.WriteString(fmt.Sprintf("\n未完成（被阻塞）：%s\n", strings.Join(failed, ", ")))
+			}
+			b.WriteString("\n")
+		}
 		b.WriteString("## 验收\n\n")
 		b.WriteString(fmt.Sprintf("- 类型：%s\n", st.Plan.Guide.Oracle.Type))
 		b.WriteString(fmt.Sprintf("- 执行：`%s` @ %s\n",
 			st.Plan.Guide.Oracle.Runner.Cmd, st.Plan.Guide.Oracle.Runner.Target))
 		b.WriteString(fmt.Sprintf("- 期望：%s\n", expectText(st.Plan.Guide.Oracle.Expect)))
+
+		if len(st.Plan.Traceability) > 0 {
+			b.WriteString("\n## 设计理由\n\n")
+			for _, tr := range st.Plan.Traceability {
+				b.WriteString(fmt.Sprintf("- **%s**：%s\n", tr.Stage, tr.Why))
+			}
+		}
 
 		if len(st.Plan.Assumptions) > 0 {
 			b.WriteString("\n## 假设\n\n")
@@ -481,9 +536,6 @@ func expectText(e contracts.Expect) string {
 	}
 	if e.StdoutEquals != "" {
 		parts = append(parts, fmt.Sprintf("stdout == %q", e.StdoutEquals))
-	}
-	if e.FileExists != "" {
-		parts = append(parts, fmt.Sprintf("文件存在 %s", e.FileExists))
 	}
 	if e.NotTriggered != nil {
 		parts = append(parts, fmt.Sprintf("not_triggered=%v", *e.NotTriggered))
@@ -537,4 +589,11 @@ func writeToolCalls(path string, records []agent.ToolRecord) error {
 		b.WriteString("\n")
 	}
 	return writeText(path, b.String())
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
 }
