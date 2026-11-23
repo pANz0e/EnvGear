@@ -123,6 +123,8 @@ func runPlan(args []string) error {
 	source := fs.String("source", "", "已提供的源码目录")
 	allowAutofill := fs.Bool("allow-autofill", true, "缺失信息时允许自动假设")
 	outDir := fs.String("out", "runs", "产出目录")
+	planFile := fs.String("plan", "", "直接加载已有计划文件，跳过规划（便于反复调执行阶段）")
+	cleanup := fs.Bool("cleanup", false, "结束(无论成败)时回收容器与快照镜像")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -197,6 +199,8 @@ func runPlan(args []string) error {
 		ConfigPath:     c.configPath,
 		PromptsDir:     c.promptsDir,
 		SkipChecks:     c.skipChecks,
+		Cleanup:        *cleanup,
+		PlanFile:       *planFile,
 		RequireRuntime: c.requireRuntime,
 	})
 
