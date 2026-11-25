@@ -1,9 +1,13 @@
-# 运行侧配置：模型服务商 / 角色绑定 / 工具参数
+﻿# 运行侧配置：模型服务商 / 角色绑定 / 工具参数
 #
 # 密钥只写环境变量名，不要写进本文件。
 #   PowerShell:  $env:DEEPSEEK_API_KEY = "sk-..."
 # 也支持命令行 --api-key 临时覆盖（推荐用于本地调试，避免密钥落盘）。
-schema_version: "llm-config/v1"
+schema_version: "llm-config/v2"
+
+# 产物与日志落盘位置（任务级子目录结构固定：planner/ workers/ evidence/ llm/）
+paths:
+  output_dir: "runs"
 
 providers:
   - name: deepseek
@@ -86,9 +90,12 @@ tools:
     shell_summary_bytes: 4000     # 回给 worker 的输出摘要上限；完整输出始终落盘
     probe_timeout_sec: 60         # 单条 stage 探针的超时（探针应当很快）
     max_parallel_workers: 4       # 同时执行的容器数上限
-    stage_max_rounds: 3           # 单个 stage 失败后最多重试几轮
+    stage_max_rounds: 3           # 单个 stage 未写 retries 时的默认重试轮次
+    max_replans: 2                # 单个任务内允许的局部重规划次数（0 = 禁止）
     snapshot_after_stage: true    # 每个 stage 成功后 docker commit 一个回滚点
-    image_mirror: "docker.m.daocloud.io"  # 本地缺镜像时的加速器前缀；留空则只用本地镜像
+    rollback_on_retry: true       # stage 重试前先回滚到最近成功快照（从干净状态重来）
+    cleanup: keep                 # keep（保留现场便于排查）| remove（任务结束后回收容器与快照）
+    image_mirror: "docker.m.daocloud.io"  # 拉取顺序：本地 → 官方 → 加速器；留空则只试前两个
 
   # 服务商检索接口（Search / Fetch）。provider 取上面 providers 里的 name。
   #

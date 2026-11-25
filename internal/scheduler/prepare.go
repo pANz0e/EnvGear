@@ -13,7 +13,7 @@ import (
 
 // PreparePhase 是拓扑准备阶段：把计划里的容器与网络真正跑起来。
 //
-// 顺序严格：建网络 → 起空壳容器 → 校验物料挂载 → 跑容器就绪检查。
+// 顺序严格：拉镜像 → 建网络并起空壳容器 → 校验容器就绪 → 校验物料挂载。
 // 全部成功之后才允许进入执行阶段。
 type PreparePhase struct{}
 
@@ -30,6 +30,7 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 		return nil
 	}
 
+	g := &st.Plan.Guide
 	topo, err := BuildTopology(st.Plan, st.Task.ID)
 	if err != nil {
 		return err
@@ -48,7 +49,7 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 	st.Log.Info("启动拓扑", "project", topo.Project, "network", container.NetworkName(topo),
 		"services", len(topo.Services))
 
-	// 先把镜像准备好：本地没有就从加速器拉，避免 compose up 卡在拉取上。
+	// 镜像：本地 → 官方 → 加速器。
 	mirror := ""
 	if st.cfg != nil {
 		mirror = st.cfg.Tools.Runtime.ImageMirror
@@ -68,44 +69,38 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 		return err
 	}
 
-	// 建立逻辑名 -> 实际容器名 的映射。
-	st.ContainerNames = make(map[string]string, len(st.Plan.Guide.Targets))
-	for _, t := range st.Plan.Guide.Targets {
-		st.ContainerNames[t.Name] = container.ContainerName(topo.Project, t.Name)
+	// 建立逻辑名 → 实际容器名 的映射。
+	st.ContainerNames = make(map[string]string, len(g.Containers))
+	for _, c := range g.Containers {
+		st.ContainerNames[c.Name] = container.ContainerName(topo.Project, c.Name)
 	}
 
-	// 容器就绪 + 物料挂载校验。
-	for _, t := range st.Plan.Guide.Targets {
-		running, err := cp.Running(ctx, st.ResolveTarget(t.Name))
+	// 容器就绪检查。
+	for _, c := range g.Containers {
+		running, err := cp.Running(ctx, st.ResolveTarget(c.Name))
 		if err != nil {
 			return err
 		}
 		if !running {
-			return fmt.Errorf("容器 %s 未处于运行状态", t.Name)
+			return fmt.Errorf("容器 %s 未处于运行状态", c.Name)
 		}
-		if err := checkContainerReady(ctx, st, t); err != nil {
+		if err := checkContainerReady(ctx, st, c); err != nil {
 			return err
 		}
 	}
 
 	// 物料挂载校验：读不到物料的话，后面所有 stage 都会白跑。
-	for _, m := range st.Plan.Guide.Materials {
-		for _, ex := range m.Expose {
-			if ex.Target == exec.ControlTarget || ex.Target == "" {
-				continue
-			}
-			probes := m.Verify
-			if len(probes) == 0 {
-				continue
-			}
-			ok, results := runProbeSet(ctx, st, ex.Target, probes,
-				filepath.Join(st.OutDir, "evidence", "_prepare", m.Name+"@"+ex.Target), probeTimeout(st))
-			if !ok {
-				return fmt.Errorf("物料 %s 在容器 %s 的挂载校验未通过:\n%s",
-					m.Name, ex.Target, probeSummary(results))
-			}
-			st.Log.Info("物料挂载校验通过", "material", m.Name, "target", ex.Target, "to", ex.To)
+	for _, m := range g.Mounts {
+		if m.Container == exec.ControlTarget || m.Container == "" || len(m.Check) == 0 {
+			continue
 		}
+		ok, results := runProbeSet(ctx, st, m.Container, m.Check,
+			filepath.Join(st.OutDir, "evidence", "_prepare", m.Name), probeTimeout(st))
+		if !ok {
+			return fmt.Errorf("物料 %s 在容器 %s 的挂载校验未通过:\n%s",
+				m.Name, m.Container, probeSummary(results))
+		}
+		st.Log.Info("物料挂载校验通过", "material", m.Name, "container", m.Container, "to", m.To)
 	}
 
 	st.Log.Info("拓扑准备完成")
@@ -113,11 +108,9 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 }
 
 // BuildTopology 把计划转成容器拓扑。
-// BuildTopology 把计划转成容器拓扑。
 //
 // taskID 用来生成项目名：项目名必须跟着**运行**走，而不是跟着计划走——
-// 同一份计划可能被多次运行（例如反复调执行阶段），用计划里的 task_id 会导致
-// 两次运行撞同一个 compose 项目与容器名。
+// 同一份计划可能被多次运行（例如反复调执行阶段），用计划里的 task.id 会撞名。
 func BuildTopology(plan *contracts.Plan, taskID string) (container.Topology, error) {
 	if plan == nil {
 		return container.Topology{}, fmt.Errorf("计划为空")
@@ -128,33 +121,33 @@ func BuildTopology(plan *contracts.Plan, taskID string) (container.Topology, err
 		Network: g.Network.Name,
 	}
 
-	for _, t := range g.Targets {
+	for _, c := range g.Containers {
 		svc := container.Service{
-			Name:      t.Name,
-			Image:     t.Image,
-			Command:   t.Command,
-			WorkDir:   t.Workdir,
-			Env:       t.Env,
-			CPUs:      float64(t.Resources.CPUs),
-			Memory:    t.Resources.Memory,
-			DependsOn: append([]string(nil), t.DependsOn...),
+			Name:      c.Name,
+			Image:     c.Image,
+			WorkDir:   c.Workdir,
+			Env:       c.Env,
+			CPUs:      float64(c.Resources.CPUs),
+			Memory:    c.Resources.Memory,
+			DependsOn: append([]string(nil), c.StartAfter...),
+		}
+		if svc.WorkDir == "" {
+			svc.WorkDir = "/root"
 		}
 		// 物料挂载：只有声明给这个容器的才挂。
-		for _, m := range g.Materials {
-			for _, ex := range m.Expose {
-				if ex.Target != t.Name || m.StagingPath == "" {
-					continue
-				}
-				svc.Mounts = append(svc.Mounts, container.Mount{
-					Source:   m.StagingPath,
-					Target:   ex.To,
-					ReadOnly: ex.Mode == "" || ex.Mode == "ro",
-				})
+		for _, m := range g.Mounts {
+			if m.Container != c.Name || strings.TrimSpace(m.LocalPath) == "" {
+				continue
 			}
+			svc.Mounts = append(svc.Mounts, container.Mount{
+				Source:   m.LocalPath,
+				Target:   m.To,
+				ReadOnly: m.IsReadonly(),
+			})
 		}
 		// 对外发布端口。
 		for _, pub := range g.Network.Publish {
-			if pub.Target != t.Name {
+			if pub.Container != c.Name {
 				continue
 			}
 			svc.Ports = append(svc.Ports, container.PublishedPort{
@@ -188,15 +181,15 @@ func projectName(taskID string) string {
 	return name
 }
 
-// checkContainerReady 跑容器就绪检查：优先用计划声明的 ready_probe，缺省只看容器在跑。
-func checkContainerReady(ctx context.Context, st *RunState, t contracts.Target) error {
-	if strings.TrimSpace(t.ReadyProbe.Cmd) == "" {
+// checkContainerReady 跑容器就绪检查：用计划里的 ready_check，缺省只看容器在跑。
+func checkContainerReady(ctx context.Context, st *RunState, c contracts.Container) error {
+	if c.ReadyCheck == nil || strings.TrimSpace(c.ReadyCheck.Cmd) == "" {
 		return nil
 	}
-	ok, results := runProbeSet(ctx, st, st.ResolveTarget(t.Name), []contracts.Probe{t.ReadyProbe},
-		filepath.Join(st.OutDir, "evidence", "_prepare", "ready@"+t.Name), probeTimeout(st))
+	ok, results := runProbeSet(ctx, st, c.Name, []contracts.Probe{*c.ReadyCheck},
+		filepath.Join(st.OutDir, "evidence", "_prepare", "ready@"+c.Name), probeTimeout(st))
 	if !ok {
-		return fmt.Errorf("容器 %s 就绪检查未通过:\n%s", t.Name, probeSummary(results))
+		return fmt.Errorf("容器 %s 就绪检查未通过:\n%s", c.Name, probeSummary(results))
 	}
 	return nil
 }

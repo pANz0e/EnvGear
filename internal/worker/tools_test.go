@@ -105,7 +105,7 @@ func TestGrepLogInvalidRegex(t *testing.T) {
 
 func TestAssembleRegistryHasThreeTools(t *testing.T) {
 	dir := t.TempDir()
-	shell := NewShellTool(nil, "c1", dir, 0, 0)
+	shell := NewShellTool(nil, "c1", dir, dir, 0, 0)
 	reg := AssembleRegistry(shell, dir)
 	names := strings.Join(reg.Names(), ",")
 	for _, want := range []string{"grep_log", "read_log", "shell"} {
@@ -123,21 +123,18 @@ func TestAssembleRegistryHasThreeTools(t *testing.T) {
 
 func TestBuildStageMessageIncludesProbesAndFailure(t *testing.T) {
 	stage := &contracts.Stage{
-		ID:      "v2",
-		Target:  "web",
-		Depends: []string{"v1"},
-		Goal:    "编译并安装",
-		Precondition: []contracts.Probe{{
+		ID:        "v2",
+		Container: "web",
+		After:     []string{"v1"},
+		Goal:      "编译并安装",
+		PreCheck: []contracts.Probe{{
 			Cmd:    "test -x /usr/bin/gcc",
 			Expect: contracts.Expect{ExitCode: intPtr(0)},
 		}},
-		Action: contracts.Action{
-			Hint:        "在 /src 里解包后 make install",
-			Constraints: []string{"不要重新下载源码"},
-			TimeoutSec:  600,
-		},
-		ExpectedPhase: "build",
-		Probe: []contracts.Probe{{
+		Hint:    "在 /src 里解包后 make install",
+		MustNot: []string{"不要重新下载源码"},
+		Phase:   "build",
+		Check: []contracts.Probe{{
 			Cmd:    "/usr/local/bin/app -v",
 			Expect: contracts.Expect{ExitCode: intPtr(0), StdoutMatches: `1\.0`},
 		}},

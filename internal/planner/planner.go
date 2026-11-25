@@ -168,8 +168,8 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 	} else {
 		p.log.Info("规划完成",
 			"stages", len(plan.Guide.Stages),
-			"targets", len(plan.Guide.Targets),
-			"materials", len(plan.Guide.Materials),
+			"containers", len(plan.Guide.Containers),
+			"mounts", len(plan.Guide.Mounts),
 			"warnings", len(report.Warnings()))
 	}
 	return res, nil
@@ -220,12 +220,15 @@ func parseAndCheck(answer string) (*contracts.Plan, contracts.Report, error) {
 		return nil, contracts.Report{}, fmt.Errorf("JSON 解析失败: %w", err)
 	}
 	if plan.TaskID == "" {
-		plan.TaskID = plan.Guide.Task.TaskID
+		plan.TaskID = plan.Guide.Task.ID
 	}
 	contracts.Normalize(&plan)
 	report := contracts.Validate(&plan)
 	return &plan, report, nil
 }
+
+// ExtractJSON 从模型输出里抠出 JSON 对象（供局部重规划等复用）。
+func ExtractJSON(s string) (string, error) { return extractJSON(s) }
 
 // extractJSON 从模型输出里抠出 JSON 对象。
 func extractJSON(s string) (string, error) {
@@ -292,7 +295,7 @@ func applyReconStats(plan *contracts.Plan, run *agent.Result, req Request) {
 	if !req.NativeSearch && strings.EqualFold(stats.SearchBackend, "native") {
 		stats.SearchBackend = "builtin"
 	}
-	plan.ReconSummary = stats
+	plan.Recon = stats
 }
 
 func snippet(s string, n int) string {

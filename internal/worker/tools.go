@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +31,12 @@ type ShellTool struct {
 	runner    exec.Runner
 	container string
 	outDir    string
-	timeout   time.Duration
-	summary   int
+	// root 是任务产物根目录。回给模型的日志路径是**相对 root** 的，
+	// 这样模型看到的是 workers/web/cmds/cmd-003/stdout.log 这种稳定路径，
+	// 不会出现宿主机绝对路径（它在容器里也访问不到）。
+	root    string
+	timeout time.Duration
+	summary int
 
 	mu  sync.Mutex
 	seq int
@@ -42,7 +47,9 @@ type ShellTool struct {
 }
 
 // NewShellTool 创建容器内 shell 工具。
-func NewShellTool(runner exec.Runner, container, outDir string, timeout time.Duration, summaryBytes int) *ShellTool {
+//
+// cmdsDir 是命令输出落盘目录；root 是任务产物根（用于把路径转成相对形式）。
+func NewShellTool(runner exec.Runner, container, cmdsDir, root string, timeout time.Duration, summaryBytes int) *ShellTool {
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
@@ -52,10 +59,33 @@ func NewShellTool(runner exec.Runner, container, outDir string, timeout time.Dur
 	return &ShellTool{
 		runner:    runner,
 		container: container,
-		outDir:    outDir,
+		outDir:    cmdsDir,
+		root:      root,
 		timeout:   timeout,
 		summary:   summaryBytes,
+		seq:       maxExistingSeq(cmdsDir),
 	}
+}
+
+// maxExistingSeq 扫描已有 cmd-NNN 目录，返回最大序号。
+//
+// 为什么要接续：L2 冷重启会换一个 worker 实例，但命令输出必须继续写进同一个
+// 编号空间——否则新一轮会从 cmd-001 覆盖掉上一轮的日志，失败证据就丢了。
+func maxExistingSeq(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	max := 0
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "cmd-") {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "cmd-")); err == nil && n > max {
+			max = n
+		}
+	}
+	return max
 }
 
 // BeginStage 在每次派发 stage 前重置命令条数预算。
@@ -106,7 +136,7 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	if t.maxCmds > 0 && t.curCmds >= t.maxCmds {
 		limit := t.maxCmds
 		t.mu.Unlock()
-		return "", fmt.Errorf("本里程碑的命令条数已达上限 %d 条（budget.max_cmds_per_stage）。"+
+		return "", fmt.Errorf("本stage的命令条数已达上限 %d 条（budget.max_cmds_per_stage）。"+
 			"请直接基于已有的输出给出结论，把没做完的部分写清楚", limit)
 	}
 	t.seq++
@@ -128,14 +158,22 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "[shell] container=%s exit=%d duration=%s\n", t.container, res.ExitCode, res.Duration.Round(time.Millisecond))
+	// 结构化元数据：调度器靠它判断「这条命令算不算成功」，不解析文本。
+	tools.SetMeta(ctx, "exit", strconv.Itoa(res.ExitCode))
+	if res.TimedOut {
+		tools.SetMeta(ctx, "timed_out", "true")
+	}
+	if res.StdoutPath != "" {
+		tools.SetMeta(ctx, "log_path", t.relPath(res.StdoutPath))
+	}
 	if a.Purpose != "" {
 		fmt.Fprintf(&b, "purpose: %s\n", a.Purpose)
 	}
 	if res.StdoutPath != "" {
-		fmt.Fprintf(&b, "full_log: %s\n", filepath.ToSlash(res.StdoutPath))
+		fmt.Fprintf(&b, "full_log: %s\n", t.relPath(res.StdoutPath))
 	}
 	if res.TimedOut {
-		fmt.Fprintf(&b, "注意：命令超过 %s 被中止。长时间操作请用 background_run。\n", t.timeout)
+		fmt.Fprintf(&b, "注意：命令超过 %s 被中止。请把命令拆小，或先确认是否有交互式提示在等待输入。\n", t.timeout)
 	}
 	b.WriteString("--- 摘要（头尾） ---\n")
 	b.WriteString(res.Summary)
@@ -143,6 +181,18 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 		fmt.Fprintf(&b, "\nstderr 共 %d 字节，完整内容见落盘文件\n", len(res.Stderr))
 	}
 	return b.String(), nil
+}
+
+// relPath 把落盘路径转成相对任务产物根的路径，供模型直接交给 read_log / grep_log。
+func (t *ShellTool) relPath(p string) string {
+	if t.root == "" {
+		return filepath.ToSlash(p)
+	}
+	rel, err := filepath.Rel(t.root, p)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return filepath.ToSlash(p)
+	}
+	return filepath.ToSlash(rel)
 }
 
 // -----------------------------------------------------------------------------
@@ -332,11 +382,11 @@ func (t *LogGrepTool) Run(ctx context.Context, raw json.RawMessage) (string, err
 // 只有三个工具，且都围绕「在容器里干活」：
 // shell 执行、read_log 看全文、grep_log 定位错误。
 // 没有联网、没有物料获取——那些是规划期的职责，worker 不该重下源码。
-func AssembleRegistry(shell *ShellTool, evidenceRoot string) *tools.Registry {
+func AssembleRegistry(shell *ShellTool, root string) *tools.Registry {
 	reg := tools.NewRegistry()
 	reg.Add(shell)
-	reg.Add(NewLogReadTool(evidenceRoot))
-	reg.Add(NewLogGrepTool(evidenceRoot))
+	reg.Add(NewLogReadTool(root))
+	reg.Add(NewLogGrepTool(root))
 	return reg
 }
 

@@ -30,6 +30,14 @@ func probeTimeout(st *RunState) time.Duration {
 // soft 探针失败只记警告，不影响整体判定——这是「只告警不阻塞」的落点。
 func runProbeSet(ctx context.Context, st *RunState, target string, probes []contracts.Probe,
 	outDir string, timeout time.Duration) (bool, []contracts.ProbeResult) {
+	return runProbeSetOn(ctx, st, st.ResolveTarget(target), target, probes, outDir, timeout)
+}
+
+// runProbeSetOn 在**指定的实际容器名**上跑探针，绕过「逻辑名 → 实际容器名」映射。
+//
+// 导出验证要用它：导出产物里的容器名与运行期容器名不是同一个。
+func runProbeSetOn(ctx context.Context, st *RunState, actualContainer, label string,
+	probes []contracts.Probe, outDir string, timeout time.Duration) (bool, []contracts.ProbeResult) {
 
 	results := make([]contracts.ProbeResult, 0, len(probes))
 	allPassed := true
@@ -43,7 +51,7 @@ func runProbeSet(ctx context.Context, st *RunState, target string, probes []cont
 			pr.Reason = "探针命令为空"
 		} else {
 			res, err := st.Runner.Run(ctx, exec.Spec{
-				Target:  st.ResolveTarget(target),
+				Target:  actualContainer,
 				Cmd:     p.Cmd,
 				Timeout: timeout,
 				OutDir:  dir,
@@ -56,6 +64,7 @@ func runProbeSet(ctx context.Context, st *RunState, target string, probes []cont
 
 			if err != nil {
 				pr.Passed = false
+				pr.ExecError = true
 				pr.Reason = "执行失败: " + err.Error()
 			} else {
 				ok, reason := exec.Eval(p.Expect, res)
@@ -72,11 +81,11 @@ func runProbeSet(ctx context.Context, st *RunState, target string, probes []cont
 
 		if st != nil && st.Log != nil {
 			if pr.Passed {
-				st.Log.Info("探针通过", "target", target, "cmd", p.Cmd)
+				st.Log.Info("探针通过", "target", label, "cmd", p.Cmd)
 			} else if pr.Soft {
-				st.Log.Warn("探针未通过（soft，不阻塞）", "target", target, "cmd", p.Cmd, "reason", pr.Reason)
+				st.Log.Warn("探针未通过（soft，不阻塞）", "target", label, "cmd", p.Cmd, "reason", pr.Reason)
 			} else {
-				st.Log.Warn("探针失败", "target", target, "cmd", p.Cmd, "reason", pr.Reason)
+				st.Log.Warn("探针失败", "target", label, "cmd", p.Cmd, "reason", pr.Reason)
 			}
 		}
 	}

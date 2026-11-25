@@ -1,366 +1,243 @@
-﻿# `plan.yaml` / `plan.json` 字段说明
+# 计划（plan.yaml / plan.json）字段说明 —— schema v2
 
-这份文档逐个说明计划（`contracts.Plan`）里的**每一个字段**：它是什么意思、谁在读它、
-以及**它在当前代码里到底有没有生效**。
+本文档描述**当前**计划格式。v2 相对 v1 做了一次大修剪：
+删掉所有「声明了但没人读」的字段，把「给人看的备注」和「内核要读的契约」分到不同层级，
+并把漏洞复现与项目运行两类任务拆成互斥子块。
 
-字段被声明、被 `Normalize` 补默认值、被 `Validate` 校验，都不等于「起作用」。
-所以每个字段都标了实际状态：
+- 契约版本：`guide/v2`（`guide.version` 字段）
+- **v1 的计划无法读入**：字段被重命名与合并，校验器会直接拒绝。
 
-| 标记 | 含义 |
-|---|---|
-| ✅ **生效** | 有代码读取，且会影响实际行为 |
-| 📋 **仅记录** | 会写进报告 / 落盘 / 展示给人，但不驱动任何行为 |
-| 🔍 **仅校验** | 只被校验器或 `Normalize` 用到，运行时不读 |
-| ❌ **未使用** | 声明了，但全代码没有任何读取 |
-
-> 一轮审计后新增的接线（本轮接上的）：`budget.max_wall_clock_sec`、`budget.max_cmds_per_stage`、
-> `stages[].max_rounds`、`targets[].depends_on`、`cleanup.on_failure`、`cleanup.snapshot_after_stage`。
+状态标记：
+✅ 生效（有代码读取并影响行为）｜📋 仅记录/报告 ｜🔍 仅校验
 
 ---
 
-## 1. 顶层 `Plan`
+## 1. 顶层：计划元信息（Plan）
+
+这一层是「计划的信封 + 给人看的备注」，**内核不据此改行为**（除了 `decision`）。
 
 | 字段 | 类型 | 必填 | 状态 | 说明 |
 |---|---|---|---|---|
-| `plan_id` | string | 否 | 📋 | 计划标识，落盘用。运行时不做处理 |
-| `task_id` | string | 是（校验会查） | 📋 | 计划归属的任务；**compose 项目名现在取自「运行」的 taskId，不是它**（用 `--plan` 反复跑时才知道为什么） |
-| `revision` | int | 否（默认 1） | 📋 | 计划版本号。重规划未实现，但报告里会显示「第 N 版」 |
+| `plan_id` | string | 否 | 📋 | 计划标识，落盘与报告用 |
+| `task_id` | string | 是 | 📋 | 归属任务。**compose 项目名取自运行的 taskId，不是它**（用 `--plan` 复跑时才看得出区别） |
+| `revision` | int | 否（默认 1） | 📋 | 计划版本号，报告里显示「第 N 版」 |
 | `decision` | string | 是 | ✅ | `proceed` / `need_info` / `need_confirmation`。`need_info` 会让 prepare 与 execute 直接跳过 |
 | `decision_reason` | string | 否 | 📋 | 写进 summary.md |
 | `confidence` | number | 否 | 📋 | 写进 summary.md |
-| `assumptions[]` | array | 否 | 📋 | 写进 summary.md；planner 被要求「缺项必须假设并留痕」 |
+| `assumptions[]` | array | 否 | 📋 | 每条 `{what, why, if_wrong}`，写进报告的「假设」一节 |
 | `open_questions[]` | array | 否 | ✅ | `decision == need_info` 时打印到 stderr，任务停住等人 |
-| `traceability[]` | array | 否 | 📋 | 设计理由，渲染进 summary.md 的「设计理由」一节 |
-| `recon_summary` | object | 否 | ✅ + 📋 | 侦察统计，写进 summary.md；其中 `search_backend` 由系统实测值覆盖模型自报值 |
+| `design_notes[]` | array | 否 | 📋 | 每条 `{stage, why}`，写进报告的「设计理由」一节 |
+| `recon` | object | 否 | 📋 | 侦察统计，由**系统按实测覆盖**，不采信模型自报 |
 
-`assumptions[]` 子字段：`id` / `statement` / `basis` / `if_wrong` —— 全部 📋（只进报告）。
-`traceability[]` 子字段：`stage` / `why` —— 📋（报告渲染）。
-
-`recon_summary` 子字段：
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `tool_calls` | ✅ + 📋 | 实际工具调用次数（系统统计后覆盖模型自报） |
-| `materials_fetched` | ✅ + 📋 | 成功取到的物料数 |
-| `search_backend` | ✅ + 📋 | 实际用的检索后端（`deepseek` / `duckduckgo` / `native` / `none`） |
-| `search_queries` | ✅ + 📋 | 检索次数 |
-| `urls_fetched` | ✅ + 📋 | 抓取/下载次数 |
-| `blocked_addresses` | 📋 | 被地址过滤拦下的请求；当前不填充 |
-| `degraded` | 📋 | 是否发生过检索降级；当前恒为 false（降级本身在日志里） |
+`recon` 子字段：`tool_calls` / `materials_fetched` / `search_backend` / `search_queries` /
+`urls_fetched` / `blocked_addresses`。全部由 planner 运行时统计后写回。
 
 ---
 
-## 2. `guide.task`
+## 2. `guide`（内核消费的契约）
 
-| 字段 | 类型 | 必填 | 状态 | 说明 |
-|---|---|---|---|---|
-| `task_id` | string | 是 | 📋 | 任务标识 |
-| `kind` | string | 是 | 🔍 | `cve_repro` / `project_run`；只被校验器用来判「CVE 任务必须有 cve_id」 |
-| `summary` | string | 否 | 📋 | 一句话摘要，渲染进 summary.md 的「任务摘要」 |
-| `raw_input` | string | 否 | ❌ | 用户原话。真实用户输入是运行时从命令行传的，计划里这份没人读 |
-| `inputs` | object | 否 | 🔍 | 结构化输入，见下 |
-| `planning` | object | 否 | 部分 | 规划自由度，见下 |
+```yaml
+guide:
+  version: guide/v2
+  task: {...}
+  containers: [...]
+  mounts: [...]
+  network: {...}
+  stages: [...]
+  acceptance: {...}
+  budget: {...}
+```
 
-### 2.1 `guide.task.inputs`
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `cve_id` | 🔍 | 只被校验器检查（`kind == cve_repro` 时必填） |
-| `component` | ❌ | 受影响组件。无读取方 |
-| `affected_versions` | ❌ | 受影响版本区间。无读取方 |
-| `repo_url` | ❌ | 计划里保留的溯源地址。**没有读取方**——真正的物料来源在 `materials[].origin.url` |
-| `commit` | ❌ | 提交号。无读取方 |
-| `language` | ❌ | 语言。无读取方 |
-| `run_hint` | ✅ | 写进 worker 的派发消息（「项目运行方式」）+ summary.md，见第 12 节 |
-
-### 2.2 `guide.task.planning`
+### 2.1 `guide.task` —— 两类任务互斥
 
 | 字段 | 状态 | 说明 |
 |---|---|---|
-| `allow_autofill` | ❌ | 计划里这份不驱动行为；真正起作用的是命令行的 `--allow-autofill` |
-| `max_stage_count` | 🔍 | 只用于校验时「stage 数超上限 → 警告」 |
-| `allow_network_egress` | ❌ | 无读取方。容器出口网络目前不受此字段控制 |
+| `id` | ✅ | 任务标识（空则回填 `plan.task_id`） |
+| `kind` | ✅🔍 | `cve_repro` / `project_run`。决定填哪个互斥块，填错硬拒 |
+| `summary` | 📋 | 一句话摘要 |
+| `cve` | ✅ | **仅 `kind: cve_repro`**，与 `project` 互斥 |
+| `project` | ✅ | **仅 `kind: project_run`**，与 `cve` 互斥 |
 
----
+**`cve` 子块**（缺任何必填项都不可复现）：
 
-## 3. `guide.base`
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `id` | 是 | CVE 编号 |
+| `component` | 是 | 受影响组件 |
+| `vulnerable_version` | 是 | **必须钉死的脆弱版本** |
+| `patch_version` | 否 | 修复版本，用于「修复版必须不触发」的差分验证 |
+| `trigger_precondition` | 是 | 复现该漏洞必须满足的环境前提（它决定 stage 要配什么） |
+| `poc_source` | 否（建议） | `inline` 或物料名 |
+
+**`project` 子块**：
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `name` | 是 | 项目名 |
+| `language` | 否（建议） | 语言，便于选基础镜像 |
+| `build_system` | 否 | 构建系统（composer / go mod / npm / maven …） |
+| `run_hint` | 是 | **怎么启动它**。写进每一轮 worker 派发消息，worker 靠它决定前台/后台与端口 |
+| `health_target` | 否 | 判定「跑起来了」的目标，例如 `GET / 期望 200` |
+
+### 2.2 `guide.containers[]`
 
 | 字段 | 状态 | 说明 |
 |---|---|---|
-| `provider` | 🔍 | 只会被补成 `docker` 并参与校验；实际执行固定用 docker |
-| `arch` | ❌ | 无读取方（**这是个真实缺口**：跨架构镜像还没支持） |
-| `network_policy.egress` | ❌ | 无读取方。容器出口策略目前不生效 |
-
----
-
-## 4. `guide.budget`
-
-这一组是**任务级预算**，与运行侧配置 `tools.runtime` / `agent` 是两层：
-计划写的是「这个任务要多少」，配置写的是「默认给多少」。计划优先。
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `max_rounds` | ❌ | 整任务「失败→修复」轮次上限。任务级修复循环未实现（目前只有 stage 级重试） |
-| `max_wall_clock_sec` | ✅ | **本轮接上**：execute 阶段用它设 `context` 超时，到点停止派发 |
-| `max_cmds_per_stage` | ✅ | **本轮接上**：worker 的 `shell` 工具在每个 stage 内按此计数，超限直接拒绝执行并提示收尾 |
-| `max_llm_calls` | ❌ | 全局 LLM 调用上限。无读取方 |
-| `max_replans` | ❌ | 重规划次数上限。重规划未实现 |
-| `max_plan_retries` | ❌ | 规划整体重试上限。规划重试未实现 |
-
----
-
-## 5. `guide.evidence`
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `stdout_tail_lines` | ❌ | 无读取方。摘要长度实际由 `tools.runtime.shell_summary_bytes` 决定 |
-| `keep_full_log` | ❌ | 无读取方。**现在恒为「保留全量」**（这是刻意的，但字段没起作用） |
-| `capture_artifacts` | ❌ | 无读取方。`stages[].artifacts` 也没实现，所以产物收集整体未实现 |
-| `dir` | ❌ | 无读取方。证据目录实际是 `runs/<任务>/evidence/` |
-
-**结论**：整个 `evidence` 段目前都不生效。其中 `dir` 与 `keep_full_log` 是**故意不接**的（理由见 13.4），`capture_artifacts` 依赖尚未实现的产物收集。
-
----
-
-## 6. `guide.materials[]`
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `name` | ✅ | 用于日志、报告、`version_pin.source: material:<名>` 的引用解析 |
-| `kind` | 📋 | 只在报告里显示 |
-| `staging_path` | ✅ | **宿主侧路径，直接作为 compose 的只读挂载源** |
-| `sha256` | 📋 | 只写进报告。**运行时不做校验**（下载时校验发生在 `download` 工具里） |
-| `size_bytes` | ❌ | 无读取方 |
-| `origin.url` | 📋 | 只在报告里显示（审计用） |
-| `origin.ref` | ❌ | 无读取方 |
-| `origin.tool` | ❌ | 无读取方 |
-| `origin.fetched_at` | ❌ | 无读取方 |
-| `expose[].target` | ✅ | 决定挂给哪个容器 |
-| `expose[].to` | ✅ | **容器内挂载路径**，worker 与探针都用它 |
-| `expose[].mode` | ✅ | `ro` / `rw` → 挂载只读与否 |
-| `verify[]` | ✅ | 拓扑准备阶段在容器内跑（用容器内路径），失败则整个准备阶段失败 |
-
----
-
-## 7. `guide.network`
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `mode` | ❌ | 只会被补成 `task_bridge`；无读取方 |
-| `name` | ✅ | 网络逻辑名，实际网络 = `<project>_<name>` |
-| `internal_only` | ❌ | 无读取方 |
-| `publish[].target` | ✅ | 哪个容器发布端口 |
-| `publish[].host_port` | ✅ | `0` → 只写容器端口，由 docker 随机分配 |
-| `publish[].container_port` | ✅ | 容器侧端口 |
-| `publish[].port` / `protocol` | ❌ | 无读取方（`publish` 用的是 `container_port`） |
-
----
-
-## 8. `guide.targets[]`
-
-| 字段 | 状态 | 说明 |
-|---|---|---|
-| `name` | ✅ | **逻辑容器名**，实际容器名 = `<project>-<name>` |
-| `role` | ✅ | 写进 worker 系统提示词（`victim` / `attacker` / `service`） |
-| `image` | ✅ | 直接用于 compose；本地缺失时按 `image_mirror` 拉取 |
-| `command` | ✅ | 空壳常驻命令，默认 `sleep infinity` |
-| `workdir` | ✅ | compose `working_dir` + worker 提示词里的默认工作目录 |
-| `resources.cpus` | ✅ | compose `cpus` |
-| `resources.memory` | ✅ | compose `mem_limit`（`2Gi` → `2g`） |
-| `ports[].port` | 🔍 | 只用于校验 `links` 的端口一致性 |
-| `ports[].protocol` | ❌ | 无读取方 |
+| `name` | ✅ | **逻辑容器名**；实际容器名 = `<project>-<name>` |
+| `image` | ✅ | 基础镜像，必须固定 tag（`latest` 会告警） |
+| `role` | ✅ | 写进 worker 系统提示词（victim / attacker / service …） |
+| `workdir` | ✅ | compose 工作目录 + worker 默认工作目录，默认 `/root` |
+| `ports` | ✅🔍 | 容器内**要监听**的端口；也用于校验 `network.links` 的端口一致性 |
 | `env` | ✅ | compose `environment` |
-| `depends_on` | ✅ | **本轮接上**：转成 compose `depends_on`（只保证启动顺序，不保证就绪） |
-| `ready_probe` | ✅ | 拓扑准备阶段在容器内跑，失败则准备阶段失败 |
+| `resources` | ✅ | `{cpus, memory}`；默认 `1` / `1Gi` |
+| `ready_check` | ✅ | 容器就绪检查，**只能写纯净镜像上必然成立的条件** |
+| `start_after` | ✅ | 仅导出 compose 时的启动顺序（`depends_on`）；执行阶段不影响派发 |
 
----
+### 2.3 `guide.mounts[]` —— 物料 = 挂给某容器的某份东西
 
-## 9. `guide.links[]`
+v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容器就写多条。
 
 | 字段 | 状态 | 说明 |
 |---|---|---|
-| `from` | ✅ | 用来给 `from` 容器的 worker 提示「同网络有哪些对端」；也参与校验 |
-| `to` | ✅ | 同上（显示对端别名）、参与校验 |
-| `protocol` | ❌ | 无读取方 |
-| `port` | ✅ | 显示在 worker 提示里；也参与校验（端口必须在目标容器 `ports` 里） |
-| `alias` | ✅ | 显示给 worker 的访问别名 |
+| `name` | ✅ | 物料名；`stage.pin.from: material:<名>` 会引用它 |
+| `container` | ✅ | 挂给哪个容器（必须存在） |
+| `local_path` | ✅ | 宿主机绝对路径。用户源码用 `--source` 的原值；规划期取得的用工具返回的路径 |
+| `to` | ✅ | 容器内挂载路径，必须绝对路径 |
+| `readonly` | ✅ | **未配置视为 `true`**（默认保护物料）。显式 `false` 才可写 |
+| `sha256` | 📋 | 外部取得的物料应给实测值（缺失只告警） |
+| `origin` | ✅ | `user`（用户提供）或 `fetched`（规划期取得）。空则按有无 sha256 推断 |
+| `check` | ✅ | 挂载后在容器内执行的校验（用容器内路径），失败则准备阶段失败 |
 
-注意：同一网络内容器名本来就能解析，`links` 是**语义约束与提示**，不是网络配置。
+> 关于「用户提供源码」：`origin: "user"` + `local_path` 指向用户目录。
+> 若构建需要就地写（如 `composer install` 生成 `vendor/`），必须 `readonly: false`。
 
----
+### 2.4 `guide.network`
 
-## 10. `guide.stages[]`
+| 字段 | 状态 | 说明 |
+|---|---|---|
+| `name` | ✅ | 网络逻辑名，实际网络 = `<project>_<name>` |
+| `publish[]` | ✅ | `{container, host_port, container_port}`；`host_port: 0` 表示自动分配 |
+| `links[]` | ✅🔍 | `{from, to, port, alias}`。用于校验端口一致性 + 给 worker 的访问提示；**不是网络配置**（同网络本来就能互访） |
+
+### 2.5 `guide.stages[]`
 
 | 字段 | 状态 | 说明 |
 |---|---|---|
 | `id` | ✅ | 图节点 ID；证据目录、快照标签都用它 |
-| `target` | ✅ | 执行容器（逻辑名）或 `@control` |
-| `depends` | ✅ | 物化成 DAG 的边 |
-| `goal` | ✅ | 写进 worker 派发消息 |
-| `version_pin.package` / `version` / `source` | ✅ | 写进 worker 派发消息；`source` 为 `material:<名>` 时校验器会核对物料存在 |
-| `version_pin.verify` | ❌ | 无读取方（自校验靠 `probe`） |
-| `precondition[]` | ✅ | 派发前跑，全过则整段 `skipped` |
-| `action.hint` | ✅ | 写进 worker 派发消息 |
-| `action.constraints` | ✅ | 写进 worker 派发消息（作为「必须遵守」） |
-| `action.timeout_sec` | ✅（弱） | 只作为「建议在 N 秒内完成」写进消息，**不做强制超时**（强制超时用的是 shell 工具超时） |
-| `expected_phase` | ✅ | 写进 worker 消息（告诉它这是 build/runtime/verify）；也参与校验 |
-| `probe[]` | ✅ | 内核执行、判定 stage 成败 |
-| `probe[].soft` | ✅ | `true` 时失败只告警、不阻塞推进 |
-| `artifacts[]` | ❌ | 无读取方（产物收集未实现） |
-| `inspect_hints[]` | ❌ | 无读取方（给分析器的只读排查建议，分析器未实现） |
-| `max_rounds` | ✅ | **本轮接上**：覆盖运行侧 `tools.runtime.stage_max_rounds` |
+| `container` | ✅ | 执行容器，或 `@control`（控制面在宿主机执行） |
+| `after` | ✅ | 前置 stage id 列表（DAG 的边）；成环会硬拒 |
+| `goal` | ✅ | 要达成的可观测状态，写进 worker 派发消息 |
+| `pin` | ✅🔍 | `{package, version, from}`；`from: material:<名>` 会校验物料存在 |
+| `pre_check` | ✅ | **必须存在**（可为空数组）。全过则整段 `skipped`；缺失会硬拒（否则重试不安全） |
+| `hint` | ✅ | 给 worker 的自然语言方向（不是命令） |
+| `must_not` | ✅ | 禁止事项，写进 worker 派发消息 |
+| `phase` | ✅ | `build` / `runtime` / `verify`。**决定导出时命令落到 Dockerfile 的哪一段** |
+| `check` | ✅ | 探针，至少一条，全部通过才算达成 |
+| `retries` | ✅ | 该 stage 失败后的重试轮次；未写则用配置 `stage_max_rounds` |
 
-### `probe[].expect` 支持的断言
-
-| 断言 | 状态 | 说明 |
-|---|---|---|
-| `exit_code` | ✅ | 整数；`0` 是合法断言值，不是「未给出」 |
-| `stdout_matches` | ✅ | RE2 正则，匹配 stdout |
-| `stdout_equals` | ✅ | 精确匹配（忽略末尾换行） |
-| `not_triggered` | ✅ | 仅用于差分验证：期望「不触发」= 命令非零退出 |
-
-`file_exists` 已从断言类型里删除——需要判断文件存在就写 `test -f /path` 看 `exit_code`。
-
----
-
-## 11. `guide.oracle` 与 `guide.cleanup` / `guide.export`
-
-### 11.1 `oracle` —— **整段目前不生效**
-
-验收阶段（verify）还没实现，所以：
-
-| 字段 | 状态 |
-|---|---|
-| `type` / `ref` / `runner.target` / `runner.cmd` / `expect` | 🔍 仅校验 |
-| `fetch.strategy` / `fetch.detail` | ❌ |
-| `runner.timeout_sec` | ❌ |
-| `negative_check.*` | ❌ |
-| `inconclusive_policy` | 🔍 仅校验取值合法性 |
-
-这是刻意的「先留契约、后接实现」，不是遗漏。
-
-### 11.2 `cleanup`
+### 2.6 `guide.acceptance` —— 任务级验收（扁平）
 
 | 字段 | 状态 | 说明 |
 |---|---|---|
-| `on_success` | ✅ | `remove` 时任务成功后回收容器与快照 |
-| `on_failure` | ✅ | **本轮接上**：任务失败时按此字段决定是否回收 |
-| `snapshot_after_stage` | ✅ | **本轮接上**：显式写了就覆盖运行侧 `tools.runtime.snapshot_after_stage`（`*bool`，nil = 听配置） |
-| `snapshot_keep` | ❌ | 无读取方（快照全留，任务结束统一删） |
+| `kind` | 🔍 | `poc`（CVE） / `script` / `health`（项目） |
+| `run_in` | ✅ | 在哪个容器里跑 |
+| `cmd` | ✅ | 验收命令 |
+| `expect` | ✅ | 断言，**必须具体**；只写 `exit_code: 0` 会告警 |
+| `negative_on_image` | ✅ | 可选：同一命令在该镜像（修复版）上必须不触发 |
 
-### 11.3 `export`
+> 验收器尚未实现，所以这些字段目前只被校验。它落地后由它消费。
 
-| 字段 | 状态 |
-|---|---|
-| `targets` | ❌ 导出编译器未实现 |
-| `recipe_cache` | ❌ 配方缓存未实现 |
+### 2.7 `guide.budget`
 
----
-
-## 12. 专门回答：`run_hint` 在项目运行任务里起了什么作用？
-
-### 审计时它是个死字段d
-
-审计发现：`guide.task.inputs.run_hint` 被 planner 认真填写（例如
-`runs/e2e-01/plan.json` 里是 `"以 apachectl start 前台守护方式运行，监听 80 端口"`），
-但**没有任何消费方读它**：
-
-- 用户原话是通过命令行 `--task` 进入 `planner.Request.RawInput` 的，planner 读的是**运行时输入**，
-  不是计划里的 `raw_input` 或 `run_hint`
-- worker 的派发消息原本只取 `goal` / `action.hint` / `constraints` / `probe` / `precondition` / `version_pin`
-- 报告原本只渲染 `decision_reason` / `assumptions` / 里程碑清单
-
-也就是说，「怎么运行这个项目」这件事，实际是靠 planner 把运行方式**翻译进 `action.hint` 和探针**来传递的，
-`run_hint` 只是一份没有下文的备注。
-
-### 现在它接上了（本轮改动）
-
-`run_hint` 被写进两处：
-
-1. **worker 的派发消息**：多一行「项目运行方式（规划期确定的意图）：…」，让 worker 知道
-   该用前台还是后台、监听哪个端口、要不要守护进程
-2. **summary.md**：多一行「运行方式：…」，让人一眼看到这个环境打算怎么跑
-
-它仍然**不是契约字段**（不驱动任何判定），属于「给智能体和人的意图提示」。
-如果将来要做结构化的运行声明（`run: {cmd, ports, health}` 交给验收器用），
-那是一次契约变更，应当和验收器一起设计，而不是现在拍板。
-
----
-
-## 13. 审计结论
-
-### 13.1 已经生效且**建议保留**的
-
-`decision`、`open_questions`、`recon_summary`（大部分）、`materials[].name/staging_path/expose/verify`、
-`network.name/publish`、`targets[]` 的多数字段、`links` 的 from/to/port/alias、
-`stages[]` 的绝大多数字段（含 `probe`/`precondition`/`max_rounds`）、`cleanup` 的四个字段、
-`budget.max_wall_clock_sec` / `max_cmds_per_stage`、`task.inputs.run_hint`。
-
-### 13.2 已在本轮接上的
-
-| 字段 | 接法 |
-|---|---|
-| `budget.max_wall_clock_sec` | execute 阶段用它设 context 超时 |
-| `budget.max_cmds_per_stage` | worker 的 `shell` 工具按 stage 计数，超限拒绝执行 |
-| `stages[].max_rounds` | 覆盖运行侧默认的重试轮次 |
-| `targets[].depends_on` | 转成 compose `depends_on`（启动顺序） |
-| `cleanup.on_failure` | 失败时按它决定是否回收 |
-| `cleanup.snapshot_after_stage` | 改成 `*bool`，显式值覆盖运行侧配置 |
-| `task.inputs.run_hint` | worker 派发消息 + 报告 |
-| `task.summary` / `traceability` / `plan_id` / `revision` | 渲染进 summary.md |
-
-### 13.3 建议**接上**（还没做，成本低、有价值）
-
-| 字段 | 建议 |
-|---|---|
-| `budget.max_llm_calls` | 用 llmlog 的调用计数器实现，超限即停 |
-| `base.arch` | 传给 compose 的 `platform`，跨架构镜像才可能 |
-| `budget.max_rounds` | 等任务级修复循环实现后再接；在那之前它是纯占位 |
-
-### 13.4 **故意不接**（这是设计选择，不是遗漏）
-
-| 字段 | 为什么不接 |
-|---|---|
-| `evidence.dir` | 证据目录是**宿主路径**，由运行侧决定（`runs/<task>/evidence`）。让模型指定宿主路径是错的——它不知道本机文件系统 |
-| `evidence.keep_full_log` | 目前**恒定保留全量日志**（这是刻意的：没有全量日志就无法归因）。要让它可关，得先把类型改成 `*bool` 并确认默认 true，否则会静默关掉所有日志 |
-| `evidence.capture_artifacts` | 依赖 `stages[].artifacts`，而产物收集整体未实现 |
-| `task.planning.allow_autofill` | 与命令行 `--allow-autofill` 重复；计划里这份永远滞后 |
-| `task.planning.allow_network_egress` | 容器出口策略未实现；即使实现，也应由运行侧配置决定 |
-
-### 13.5 建议**删除**（没有意义或已被别处取代）
-
-| 字段 | 理由 |
-|---|---|
-| `task.raw_input` | 与运行时输入重复；计划里这份永远不会是最新的 |
-| `task.inputs.repo_url` / `commit` / `language` / `component` / `affected_versions` | 没有消费方；物料来源已由 `materials[].origin` 表达 |
-| `base.provider` | 后端固定 docker |
-| `network.mode` / `internal_only` | 无读取方 |
-| `network.publish[].port` / `protocol` | 与 `container_port` 重复 |
-| `targets[].ports[].protocol` | 只用于校验且校验没用它 |
-| `material.size_bytes` / `origin.ref` / `origin.tool` / `origin.fetched_at` | 纯冗余元数据 |
-| `links[].protocol` | 无读取方 |
-| `stages[].version_pin.verify` | 自校验统一走 `probe` |
-
-### 13.6 保留但**明确标注「待实现」**
-
-`oracle.*`（验收器）、`budget.max_rounds` / `max_replans` / `max_plan_retries`（修复与重规划循环）、
-`stages[].artifacts` / `inspect_hints`（产物收集、分析器排查）、
-`cleanup.snapshot_keep`（快照轮换）、`export.*`（导出编译器）、`base.arch`（跨架构）。
-
-这些不删，因为它们是设计的一部分，只是排期在后面。文档里标注清楚，
-避免有人以为「写了就会生效」。
-
----
-
-## 14. 一个必须记住的设计原则
-
-计划里出现的字段分两类，**混在一起就会出问题**：
-
-| 类型 | 例子 | 谁负责 |
+| 字段 | 状态 | 说明 |
 |---|---|---|
-| **契约（会被消费）** | `probe`、`precondition`、`materials[].expose` | 内核 |
-| **备注（给人看的）** | `assumptions`、`traceability`、`run_hint` | 报告渲染器 |
+| `max_wall_clock_sec` | ✅ | 整任务墙钟上限，execute 用它设 context 超时 |
+| `max_cmds_per_stage` | ✅ | 单 stage 允许的命令条数；worker 的 shell 按此计数，超限拒绝 |
 
-当前的问题是：这两类在结构体里长得一样，而备注类字段既没有统一渲染、也没有「未使用」的标记。
-建议后续加一条规则：**新增计划字段时，必须同时说明它由谁消费**；
-只给人看的字段，统一放到 `annotations` 之类的子对象里，和契约字段物理隔开。
+---
+
+## 3. `expect` 支持的断言
+
+| 断言 | 说明 |
+|---|---|
+| `exit_code` | 整数。`0` 是合法断言值，不是「未给出」 |
+| `stdout_matches` | RE2 正则，匹配 stdout |
+| `stdout_equals` | 精确匹配（忽略末尾换行） |
+| `not_triggered` | 仅差分验证：期望「不触发」= 命令非零退出 |
+
+**没有 `file_exists`**。要判断文件存在就写 `test -f /path`，看 `exit_code`。
+
+---
+
+## 4. 运行侧决定、计划不该管的
+
+以下内容从 v1 的计划里**移出**，改由配置或命令行决定：
+
+| 内容 | 现在的来源 |
+|---|---|
+| 证据/日志目录 | `paths.output_dir`（配置）+ 固定子目录结构 |
+| 是否保留容器与快照 | `tools.runtime.cleanup: keep\|remove`，或 `--cleanup` |
+| 是否每 stage 快照 | `tools.runtime.snapshot_after_stage` |
+| 是否重试前回滚 | `tools.runtime.rollback_on_retry` |
+| 镜像加速器 | `tools.runtime.image_mirror` |
+| 是否允许自主假设 | 命令行 `--allow-autofill` |
+| 命令超时 / 探针超时 / 并行度 | `tools.runtime.*` |
+
+理由：这些是**运维与运行环境**的决定。planner 不知道宿主机文件系统长什么样、
+也不知道这次是调试还是生产，让它写只会产生无效值。
+
+---
+
+## 5. 产物目录结构（由运行侧固定）
+
+```
+<paths.output_dir>/<task-id>/
+  plan.json  plan.yaml  summary.md  run.log  input.json
+  recipe.jsonl              构建配方：只含成功且当前有效的命令
+  docker-compose.yaml       执行用的 compose
+  planner/                  规划器会话（transcript.json / tool_calls.jsonl / raw.txt）
+  workers/<容器>/            每个 worker 的会话、命令输出（cmds/）、每 stage 自评
+  evidence/<stage>/          探针证据（pre_check / attempt-NN / probe-NN）
+  materials/                 物料暂存区
+  llm/                       模型调用日志
+```
+
+**planner 与 worker 的日志严格分目录**，不要混在一起看。
+
+---
+
+## 6. 与 v1 的差异速查
+
+| v1 | v2 |
+|---|---|
+| `guide.targets[]` | `guide.containers[]` |
+| `guide.materials[].expose[]` | 合并成 `guide.mounts[]`（一条 = 物料+容器+路径） |
+| `guide.links[]` | `guide.network.links[]` |
+| `stages[].depends` | `stages[].after` |
+| `stages[].probe` | `stages[].check` |
+| `stages[].precondition` | `stages[].pre_check` |
+| `stages[].expected_phase` | `stages[].phase` |
+| `stages[].action.hint/constraints` | 提平为 `stages[].hint` / `stages[].must_not` |
+| `stages[].version_pin` | `stages[].pin` |
+| `stages[].max_rounds` | `stages[].retries` |
+| `guide.oracle`（嵌套四层） | `guide.acceptance`（扁平 6 字段） |
+| `task.inputs.*`（7 字段） | `task.cve` 与 `task.project` 两个互斥块 |
+| `guide.base` / `evidence` / `cleanup` / `export` / `network.mode` | **删除**（改由运行侧配置） |
+| `plan.traceability` | `plan.design_notes` |
+| `plan.recon_summary` | `plan.recon` |
+| `stages[].artifacts` / `inspect_hints` | **删除**（未实现且无消费方） |
+
+---
+
+## 7. 记录「worker 用到了哪些物料」的方式（供导出用）
+
+构建配方 `recipe.jsonl` 每条记录带 `uses_mounts`，它是**命令文本里出现过的容器内挂载路径**。
+例如命令是 `tar xf /src/think-8.1.3.tar.gz -C /build`，`uses_mounts` 就是 `["/src"]`。
+
+导出 Dockerfile 时据此决定「哪些物料要 COPY、COPY 到哪」：物料声明的 `to` 就是 COPY 的目标目录。
+**命令里没出现过任何挂载路径的物料不会被 COPY**——这正是「怎么确定物料真的被 worker 用了」
+的机械答案：看命令文本，不靠猜。
+
+已知局限：路径拼接（`cd /src && tar xf think.tar.gz`）、通过脚本间接引用、解包后的二次引用
+都不会被这条规则捕获。真正做导出编译器时还需要补两条规则：
+「从 `cd` 推导当前目录」和「跟踪解包产物的路径」。

@@ -75,8 +75,7 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 		},
 	})
 
-	// 上下文阈值按模型窗口推算，而不是写死一个数：
-	// 1M 窗口的模型不应该在 60k token 时就开始压缩。
+	// 上下文阈值按模型窗口推算
 	contextChars := s.cfg.ContextCharsFor(s.resolved.Provider)
 	if s.resolved.MaxContextChars > 0 {
 		contextChars = s.resolved.MaxContextChars // 角色级显式覆盖优先
@@ -128,19 +127,18 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 	if req.MaxStages > 20 {
 		req.MaxStages = 20
 	}
-	// 纯代码校验管不到磁盘：物料的 staging_path 必须真的存在，否则控制面挂载时会失败。
+	// 纯代码校验管不到磁盘：物料的 local_path 必须真的存在，否则控制面挂载时会失败。
 	req.ExtraCheck = func(p *contracts.Plan) []string {
 		var problems []string
-		for _, m := range p.Guide.Materials {
-			sp := m.StagingPath
-			if sp == "" {
+		for _, m := range p.Guide.Mounts {
+			if m.LocalPath == "" {
 				continue
 			}
-			if _, err := os.Stat(sp); err != nil {
+			if _, err := os.Stat(m.LocalPath); err != nil {
 				problems = append(problems,
-					fmt.Sprintf("物料 %q 的 staging_path 在磁盘上不存在: %s。"+
-						"如果这份物料其实没取到，就不要写进 materials，改为让容器用包管理器安装"+
-						"（version_pin.source 写 apt:/pypi/npm/go）", m.Name, sp))
+					fmt.Sprintf("物料 %q 的 local_path 在磁盘上不存在: %s。"+
+						"如果这份物料其实没取到，就不要写进 mounts，改为让容器用包管理器安装"+
+						"（pin.from 写 apt:/pypi/npm/go）", m.Name, m.LocalPath))
 			}
 		}
 		return problems
@@ -202,7 +200,7 @@ func (s *PlannerPhase) loadPlan(st *RunState) error {
 	st.Log.Info("已从磁盘加载计划（跳过模型规划）",
 		"file", s.planFile,
 		"stages", len(plan.Guide.Stages),
-		"targets", len(plan.Guide.Targets))
+		"containers", len(plan.Guide.Containers))
 	return nil
 }
 
@@ -377,8 +375,16 @@ func floatPtr(v float64) *float64 { return &v }
 // 产物落盘
 // -----------------------------------------------------------------------------
 
+// writeArtifacts 落盘规划产物。
+//
+// planner 的会话与工具调用放在 <任务>/planner/ 下，**与 worker 的 workers/ 严格分开**：
+// 两边的 transcript 与 tool_calls 用途不同，混在一个目录里没法排查。
 func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 	dir := st.OutDir
+	plannerDir := filepath.Join(dir, "planner")
+	if err := os.MkdirAll(plannerDir, 0o755); err != nil {
+		return err
+	}
 
 	if err := writeJSON(filepath.Join(dir, "input.json"), st.Task); err != nil {
 		return err
@@ -392,14 +398,14 @@ func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 		}
 	}
 	if res.RunResult != nil {
-		if err := writeJSON(filepath.Join(dir, "transcript.json"), res.RunResult.Messages); err != nil {
+		if err := writeJSON(filepath.Join(plannerDir, "transcript.json"), res.RunResult.Messages); err != nil {
 			return err
 		}
-		if err := writeToolCalls(filepath.Join(dir, "tool_calls.jsonl"), res.RunResult.ToolRecords); err != nil {
+		if err := writeToolCalls(filepath.Join(plannerDir, "tool_calls.jsonl"), res.RunResult.ToolRecords); err != nil {
 			return err
 		}
 	}
-	if err := writeText(filepath.Join(dir, "planner_raw.txt"), res.RawAnswer); err != nil {
+	if err := writeText(filepath.Join(plannerDir, "raw.txt"), res.RawAnswer); err != nil {
 		return err
 	}
 	return nil
@@ -414,14 +420,25 @@ func WriteReport(st *RunState) error {
 	b.WriteString("# 规划结果\n\n")
 	b.WriteString(fmt.Sprintf("- 任务标识：%s\n", st.Task.ID))
 	if st.Plan != nil {
+		g := &st.Plan.Guide
 		if st.Plan.PlanID != "" {
 			b.WriteString(fmt.Sprintf("- 计划标识：%s（第 %d 版）\n", st.Plan.PlanID, st.Plan.Revision))
 		}
-		if summary := strings.TrimSpace(st.Plan.Guide.Task.Summary); summary != "" {
+		if summary := strings.TrimSpace(g.Task.Summary); summary != "" {
 			b.WriteString(fmt.Sprintf("- 任务摘要：%s\n", summary))
 		}
-		if hint := strings.TrimSpace(st.Plan.Guide.Task.Inputs.RunHint); hint != "" {
-			b.WriteString(fmt.Sprintf("- 运行方式：%s\n", hint))
+		b.WriteString(fmt.Sprintf("- 任务类型：%s\n", g.Task.Kind))
+		if g.Task.CVE != nil {
+			b.WriteString(fmt.Sprintf("- 漏洞：%s（%s %s）\n",
+				g.Task.CVE.ID, g.Task.CVE.Component, g.Task.CVE.VulnerableVersion))
+		}
+		if p := g.Task.Project; p != nil {
+			if p.RunHint != "" {
+				b.WriteString(fmt.Sprintf("- 运行方式：%s\n", p.RunHint))
+			}
+			if p.Language != "" {
+				b.WriteString(fmt.Sprintf("- 语言/构建：%s / %s\n", p.Language, p.BuildSystem))
+			}
 		}
 		b.WriteString(fmt.Sprintf("- 处置建议：%s\n", st.Plan.Decision))
 		if st.Plan.DecisionReason != "" {
@@ -429,8 +446,8 @@ func WriteReport(st *RunState) error {
 		}
 		b.WriteString(fmt.Sprintf("- 置信度：%.2f\n", st.Plan.Confidence))
 		b.WriteString(fmt.Sprintf("- 容器数：%d，物料数：%d，里程碑数：%d\n",
-			len(st.Plan.Guide.Targets), len(st.Plan.Guide.Materials), len(st.Plan.Guide.Stages)))
-		rs := st.Plan.ReconSummary
+			len(g.Containers), len(g.Mounts), len(g.Stages)))
+		rs := st.Plan.Recon
 		b.WriteString(fmt.Sprintf("- 侦察：工具调用 %d 次，检索后端 %s（%d 次查询），抓取 %d 个地址，取得物料 %d 份\n",
 			rs.ToolCalls, rs.SearchBackend, rs.SearchQueries, rs.URLsFetched, rs.MaterialsFetched))
 	} else {
@@ -439,35 +456,32 @@ func WriteReport(st *RunState) error {
 
 	if st.Plan != nil {
 		b.WriteString("\n## 容器\n\n")
-		for _, t := range st.Plan.Guide.Targets {
+		for _, t := range st.Plan.Guide.Containers {
 			b.WriteString(fmt.Sprintf("- `%s`（%s）镜像 `%s`\n", t.Name, t.Role, t.Image))
 		}
-		if len(st.Plan.Guide.Materials) > 0 {
+		if len(st.Plan.Guide.Mounts) > 0 {
 			b.WriteString("\n## 物料\n\n")
-			for _, m := range st.Plan.Guide.Materials {
-				mounts := make([]string, 0, len(m.Expose))
-				for _, e := range m.Expose {
-					mounts = append(mounts, fmt.Sprintf("%s→%s", e.Target, e.To))
+			for _, m := range st.Plan.Guide.Mounts {
+				mode := "只读"
+				if !m.IsReadonly() {
+					mode = "可写"
 				}
-				b.WriteString(fmt.Sprintf("- `%s`（%s）:%s，sha256=%s\n",
-					m.Name, m.Kind, strings.Join(mounts, " "), shortSHA(m.SHA256)))
-				if m.Origin.URL != "" {
-					b.WriteString(fmt.Sprintf("  - 来源：%s\n", m.Origin.URL))
-				}
+				b.WriteString(fmt.Sprintf("- `%s`（%s）→ %s:%s（%s）\n",
+					m.Name, m.Origin, m.Container, m.To, mode))
 			}
 		}
 		b.WriteString("\n## 里程碑\n\n")
 		for _, sg := range st.Plan.Guide.Stages {
-			b.WriteString(fmt.Sprintf("### %s → %s\n\n", sg.ID, sg.Target))
+			b.WriteString(fmt.Sprintf("### %s → %s\n\n", sg.ID, sg.Container))
 			b.WriteString(fmt.Sprintf("- 目标：%s\n", sg.Goal))
-			b.WriteString(fmt.Sprintf("- 阶段：%s\n", sg.ExpectedPhase))
+			b.WriteString(fmt.Sprintf("- 阶段：%s\n", sg.Phase))
 			b.WriteString("- 探针：\n")
-			for _, pr := range sg.Probe {
+			for _, pr := range sg.Check {
 				b.WriteString(fmt.Sprintf("  - `%s` → %s\n", pr.Cmd, expectText(pr.Expect)))
 			}
-			if len(sg.Action.Constraints) > 0 {
+			if len(sg.MustNot) > 0 {
 				b.WriteString("- 约束：\n")
-				for _, c := range sg.Action.Constraints {
+				for _, c := range sg.MustNot {
 					b.WriteString(fmt.Sprintf("  - %s\n", c))
 				}
 			}
@@ -482,22 +496,84 @@ func WriteReport(st *RunState) error {
 			b.WriteString("| 里程碑 | 容器 | 状态 | 轮次 | 快照 |\n|---|---|---|---|---|\n")
 			for _, n := range st.Graph.Nodes() {
 				b.WriteString(fmt.Sprintf("| %s | %s | %s | %d | %s |\n",
-					n.Stage.ID, n.Stage.Target, n.State, n.Round, orDash(n.Snapshot)))
+					n.Stage.ID, n.Stage.Container, n.State, n.Round, orDash(n.Snapshot)))
 			}
 			if failed := st.Graph.ByState(contracts.NodeBlocked); len(failed) > 0 {
 				b.WriteString(fmt.Sprintf("\n未完成（被阻塞）：%s\n", strings.Join(failed, ", ")))
 			}
 			b.WriteString("\n")
 		}
-		b.WriteString("## 验收\n\n")
-		b.WriteString(fmt.Sprintf("- 类型：%s\n", st.Plan.Guide.Oracle.Type))
-		b.WriteString(fmt.Sprintf("- 执行：`%s` @ %s\n",
-			st.Plan.Guide.Oracle.Runner.Cmd, st.Plan.Guide.Oracle.Runner.Target))
-		b.WriteString(fmt.Sprintf("- 期望：%s\n", expectText(st.Plan.Guide.Oracle.Expect)))
 
-		if len(st.Plan.Traceability) > 0 {
+		// 构建配方：翻译 Dockerfile 的输入。
+		if st.Recipe != nil {
+			entries := st.Recipe.Entries()
+			if len(entries) > 0 {
+				b.WriteString("\n## 构建配方\n\n")
+				b.WriteString(fmt.Sprintf("共 %d 条成功命令（按容器/stage 顺序）：\n\n", len(entries)))
+				for _, e := range entries {
+					b.WriteString(fmt.Sprintf("- [%s/%s/%s] `%s`\n", e.Container, e.Stage, e.Phase, e.Command))
+				}
+			}
+		}
+
+		acc := st.Plan.Guide.Acceptance
+		b.WriteString("\n## 验收标准（计划声明）\n\n")
+		b.WriteString(fmt.Sprintf("- 类型：%s\n", acc.Kind))
+		b.WriteString(fmt.Sprintf("- 执行：`%s` @ %s\n", acc.Cmd, acc.RunIn))
+		b.WriteString(fmt.Sprintf("- 期望：%s\n", expectText(acc.Expect)))
+		if acc.NegativeOnImage != "" {
+			b.WriteString(fmt.Sprintf("- 反向验证镜像：%s\n", acc.NegativeOnImage))
+		}
+
+		// 任务级验收的实际结论：这是「任务是否完成」的唯一信号。
+		if st.Acceptance != nil {
+			b.WriteString("\n## 任务级验收结论\n\n")
+			b.WriteString(fmt.Sprintf("- 状态：**%s**\n", st.Acceptance.State))
+			b.WriteString(fmt.Sprintf("- 理由：%s\n", st.Acceptance.Reason))
+			for _, pr := range st.Acceptance.Probes {
+				state := "通过"
+				if !pr.Passed {
+					state = "未通过"
+				}
+				b.WriteString(fmt.Sprintf("- `%s` → %s（退出码 %d）\n", pr.Cmd, state, pr.ExitCode))
+				if pr.Observed != "" {
+					b.WriteString(fmt.Sprintf("  - 实测：%s\n", oneLine(pr.Observed, 300)))
+				}
+			}
+			if st.Acceptance.Diagnosis != "" {
+				b.WriteString("\n### 归因说明（模型给出，仅供参考）\n\n")
+				b.WriteString(st.Acceptance.Diagnosis)
+				b.WriteString("\n")
+			}
+		}
+
+		if st.Replans > 0 {
+			b.WriteString(fmt.Sprintf("\n## 重规划\n\n- 共发生 %d 次局部重规划（失败 stage + 下游子图）\n", st.Replans))
+		}
+
+		// 导出产物与导出验证。
+		if st.Export != nil {
+			ex := st.Export
+			b.WriteString("\n## 导出产物\n\n")
+			b.WriteString(fmt.Sprintf("- 目录：`%s`\n", ex.Dir))
+			b.WriteString(fmt.Sprintf("- compose：`%s`\n", ex.ComposeFile))
+			for _, p := range ex.Plans {
+				b.WriteString(fmt.Sprintf("- **%s**：RUN %d / ENV %d / COPY %d，CMD `%s`\n",
+					p.Container, len(p.RunLines), len(p.EnvLines), len(p.CopyLines), orDash(p.CmdLine)))
+				for _, d := range p.Dropped {
+					b.WriteString(fmt.Sprintf("  - 已剔除（构建期无法复现）：`%s`\n", oneLine(d, 160)))
+				}
+			}
+			b.WriteString(fmt.Sprintf("- 导出验证：构建 %v，启动 %v，验收通过 %v\n",
+				ex.BuildLog != "", ex.Started, ex.Verified))
+			if ex.Failure != "" {
+				b.WriteString(fmt.Sprintf("- 失败原因：%s\n", ex.Failure))
+			}
+		}
+
+		if len(st.Plan.DesignNotes) > 0 {
 			b.WriteString("\n## 设计理由\n\n")
-			for _, tr := range st.Plan.Traceability {
+			for _, tr := range st.Plan.DesignNotes {
 				b.WriteString(fmt.Sprintf("- **%s**：%s\n", tr.Stage, tr.Why))
 			}
 		}
@@ -505,8 +581,8 @@ func WriteReport(st *RunState) error {
 		if len(st.Plan.Assumptions) > 0 {
 			b.WriteString("\n## 假设\n\n")
 			for _, a := range st.Plan.Assumptions {
-				b.WriteString(fmt.Sprintf("- **%s**：%s\n  - 依据：%s\n  - 如果错了：%s\n",
-					a.ID, a.Statement, a.Basis, a.IfWrong))
+				b.WriteString(fmt.Sprintf("- **%s**\n  - 依据：%s\n  - 如果错了：%s\n",
+					a.What, a.Why, a.IfWrong))
 			}
 		}
 		if len(st.Plan.OpenQuestions) > 0 {
@@ -589,11 +665,4 @@ func writeToolCalls(path string, records []agent.ToolRecord) error {
 		b.WriteString("\n")
 	}
 	return writeText(path, b.String())
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "—"
-	}
-	return s
 }

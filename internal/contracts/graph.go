@@ -62,10 +62,13 @@ type ProbeResult struct {
 	Soft     bool
 	ExitCode int
 	TimedOut bool
-	Reason   string
-	Observed string
-	Evidence string
-	Duration time.Duration
+	// ExecError 表示「命令根本没跑起来」（容器不在、执行器故障等），
+	// 与「跑起来了但断言不满足」是两类完全不同的问题：前者无法判定任务成败。
+	ExecError bool
+	Reason    string
+	Observed  string
+	Evidence  string
+	Duration  time.Duration
 }
 
 // StageOutcome 是一次 stage 执行（worker + 探针）的完整结果。
@@ -134,7 +137,7 @@ func Materialize(g *Guide) (*StageGraph, error) {
 		}
 		graph.nodes[s.ID] = &Node{
 			Stage: s,
-			Deps:  append([]string(nil), s.Depends...),
+			Deps:  append([]string(nil), s.After...),
 			State: NodePending,
 		}
 	}
@@ -160,7 +163,7 @@ func Materialize(g *Guide) (*StageGraph, error) {
 	graph.order = order
 
 	for _, id := range order {
-		t := graph.nodes[id].Stage.Target
+		t := graph.nodes[id].Stage.Container
 		graph.byTarget[t] = append(graph.byTarget[t], id)
 	}
 	return graph, nil
@@ -420,6 +423,8 @@ func (g *StageGraph) AllSettled() bool {
 
 // AllPassed 判断是否所有节点都已满足（通过或跳过）。
 func (g *StageGraph) AllPassed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for _, n := range g.nodes {
 		if !n.State.Satisfied() {
 			return false
@@ -462,7 +467,25 @@ func (g *StageGraph) SnapshotPoints() []string {
 	return out
 }
 
-// LatestSnapshot 返回拓扑序里最后一个成功快照；没有则返回空串。
+// LatestSnapshotIn 返回**某个容器**最近一次成功快照。
+//
+// 回滚必须按容器取，不能全局取：多容器任务里每个容器的进度不同，
+// 拿全局最新的快照会把 A 容器回滚到 B 容器的镜像上（实测踩过）。
+func (g *StageGraph) LatestSnapshotIn(container string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var last string
+	for _, id := range g.order {
+		n := g.nodes[id]
+		if n == nil || n.Stage.Container != container || n.Snapshot == "" || !n.State.Satisfied() {
+			continue
+		}
+		last = n.Snapshot
+	}
+	return last
+}
+
+// LatestSnapshot 返回拓扑序里最后一个成功快照（不分容器，仅用于报告）。
 func (g *StageGraph) LatestSnapshot() string {
 	points := g.SnapshotPoints()
 	if len(points) == 0 {
@@ -478,7 +501,7 @@ func (g *StageGraph) Summary() string {
 	fmt.Fprintf(&b, "%d/%d 已完成\n", done, total)
 	for _, id := range g.order {
 		n := g.nodes[id]
-		fmt.Fprintf(&b, "  %-6s %-10s target=%s", id, n.State, n.Stage.Target)
+		fmt.Fprintf(&b, "  %-6s %-10s target=%s", id, n.State, n.Stage.Container)
 		if n.Round > 0 {
 			fmt.Fprintf(&b, " round=%d", n.Round)
 		}
@@ -488,6 +511,127 @@ func (g *StageGraph) Summary() string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// NodeOutcome 是「已满足节点」的状态快照，用于重规划后恢复。
+type NodeOutcome struct {
+	State    NodeState
+	Snapshot string
+	Report   string
+	Probes   []ProbeResult
+	Round    int
+	Attempts int
+}
+
+// SatisfiedSnapshot 拍下所有「已满足」节点的状态。
+//
+// 必须在**替换图定义之前**调用：ReplaceStages 会原地换掉 g.nodes，
+// 事后再去看旧图就什么也看不到了（这个坑实测踩过——重规划后已通过
+// 的里程碑被全部重跑了一遍）。
+func (g *StageGraph) SatisfiedSnapshot() map[string]NodeOutcome {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	saved := make(map[string]NodeOutcome, len(g.nodes))
+	for id, n := range g.nodes {
+		if !n.State.Satisfied() {
+			continue
+		}
+		saved[id] = NodeOutcome{
+			State:    n.State,
+			Snapshot: n.Snapshot,
+			Report:   n.LastReport,
+			Probes:   append([]ProbeResult(nil), n.LastProbes...),
+			Round:    n.Round,
+			Attempts: n.Attempts,
+		}
+	}
+	return saved
+}
+
+// Restore 用快照恢复状态，返回被恢复的 stage id。
+//
+// 只有「新图里仍然存在」的 id 会被恢复；已通过 milestone 的定义不允许被改动，
+// 所以恢复是安全的。
+func (g *StageGraph) Restore(saved map[string]NodeOutcome) []string {
+	if len(saved) == 0 {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var kept []string
+	for id, n := range g.nodes {
+		s, ok := saved[id]
+		if !ok {
+			continue
+		}
+		n.State = s.State
+		n.Snapshot = s.Snapshot
+		n.LastReport = s.Report
+		n.LastProbes = s.Probes
+		n.Round = s.Round
+		n.Attempts = s.Attempts
+		kept = append(kept, id)
+	}
+	sort.Strings(kept)
+	return kept
+}
+
+// ReplaceStages 用新的 stage 集合替换当前图里的 stage 定义（用于局部重规划）。
+//
+// 它只换「定义」，不碰状态；调用方应先 SatisfiedSnapshot 再用 Restore 恢复。
+func (g *StageGraph) ReplaceStages(stages []Stage) error {
+	next, err := Materialize(&Guide{Version: SchemaVersion, Stages: stages})
+	if err != nil {
+		return err
+	}
+
+	next.mu.Lock()
+	nodes := make(map[string]*Node, len(next.nodes))
+	for id, n := range next.nodes {
+		nodes[id] = n
+	}
+	order := append([]string(nil), next.order...)
+	byTarget := next.byTarget
+	next.mu.Unlock()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.nodes = nodes
+	g.order = order
+	g.byTarget = byTarget
+	return nil
+}
+
+// DownstreamOf 返回某个 stage 的可达下游集合（含它自己）。
+//
+// 重规划的范围就是「失败的 stage + 它的下游子图」：上游已通过不该重做，
+// 下游依赖它的产物，定义很可能也要跟着改。
+func (g *StageGraph) DownstreamOf(id string) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	seen := map[string]bool{id: true}
+	queue := []string{id}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		n, ok := g.nodes[cur]
+		if !ok {
+			continue
+		}
+		for _, dep := range n.Dependents {
+			if !seen[dep] {
+				seen[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for s := range seen {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func clipText(s string, n int) string {

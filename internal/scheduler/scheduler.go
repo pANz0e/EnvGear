@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"envgear/internal/agent"
 	"envgear/internal/config"
 	"envgear/internal/container"
 	"envgear/internal/contracts"
@@ -62,9 +63,32 @@ type RunState struct {
 	// ContainerNames 是「计划里的逻辑容器名 → 实际 docker 容器名」的映射。
 	// 计划里写的是 web / victim，实际容器名带任务前缀，避免多任务撞名。
 	ContainerNames map[string]string
+	// Recipe 是构建配方：只记录「成功且当前有效」的命令，供最后翻译成 Dockerfile。
+	Recipe *Recipe
+	// Replans 是本次任务已经发生的局部重规划次数。
+	Replans int
+	// Acceptance 是任务级验收的结果（四态）。
+	Acceptance *AcceptanceResult
+	// Export 是 Dockerfile / compose 翻译的结果。
+	Export *ExportResult
 
 	// cfg 是运行配置，阶段内部使用。
 	cfg *config.File
+}
+
+// recordRecipe 把某个 stage 的成功命令写进构建配方。
+func (st *RunState) recordRecipe(target string, stage *contracts.Stage, attempt int,
+	records []agent.ToolRecord) {
+	if st.Recipe == nil || st.Plan == nil {
+		return
+	}
+	var mounts []contracts.Mount
+	for _, m := range st.Plan.Guide.Mounts {
+		if m.Container == target {
+			mounts = append(mounts, m)
+		}
+	}
+	st.Recipe.Add(target, stage, attempt, mounts, records)
 }
 
 // ResolveTarget 把计划里的逻辑容器名翻译成实际容器名。
@@ -113,6 +137,8 @@ type Options struct {
 	Cleanup bool
 	// PlanFile 非空时跳过规划，直接从磁盘加载计划（便于反复调执行阶段）。
 	PlanFile string
+	// MaxWallClockSec 非 0 时覆盖计划里的任务墙钟（秒）。
+	MaxWallClockSec int
 }
 
 // Scheduler 是调度器。
@@ -130,7 +156,10 @@ func New(opts Options) *Scheduler {
 		opts.OutDir = "runs"
 	}
 	s := &Scheduler{opts: opts}
-	// 流水线：规划 → 拓扑准备 → 执行。（验收阶段尚未实现）
+	// 流水线：规划 → 拓扑准备 → 执行 → 任务级验收 → 导出 → 导出验证。
+	//
+	// 所有组件（含验证器与导出器）都由调度器统一串联：
+	// 它们只实现 PipelinePhase，不互相调用，也不各自决定何时运行。
 	s.phases = []PipelinePhase{
 		&PlannerPhase{
 			cfg:      opts.Config,
@@ -141,6 +170,25 @@ func New(opts Options) *Scheduler {
 		},
 		&PreparePhase{},
 		&ExecutePhase{
+			cfg:          opts.Config,
+			resolved:     opts.Resolved,
+			prompts:      opts.Prompts,
+			logger:       opts.Logger,
+			maxWallClock: opts.MaxWallClockSec,
+		},
+		&VerifyPhase{
+			cfg:      opts.Config,
+			resolved: opts.Resolved,
+			prompts:  opts.Prompts,
+			logger:   opts.Logger,
+		},
+		&ExportPhase{
+			cfg:      opts.Config,
+			resolved: opts.Resolved,
+			prompts:  opts.Prompts,
+			logger:   opts.Logger,
+		},
+		&VerifyExportPhase{
 			cfg:      opts.Config,
 			resolved: opts.Resolved,
 			prompts:  opts.Prompts,
@@ -198,6 +246,7 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 		LLMLog:     llmLog,
 		Log:        logger,
 		Runner:     exec.NewDockerRunner(),
+		Recipe:     NewRecipe(filepath.Join(absOut, "recipe.jsonl")),
 		cfg:        s.opts.Config,
 	}
 
@@ -246,26 +295,19 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 
 // cleanupContainer 按需回收容器与快照镜像。
 //
-// 默认不清理（保留现场便于排查）；传 --cleanup 或计划里写明 remove 时才执行。
-// 成功与失败用两个不同的字段：cleanup.on_success 与 cleanup.on_failure。
-// 这里的顺序很重要：先 down 容器，再删快照镜像，否则镜像还被容器占用。
+// 回收策略**不看计划**：留不留现场是运维决定，不该由 planner 写在 plan 里。
+// 来源只有两处：命令行 --cleanup，或配置 tools.runtime.cleanup: remove。
+// 这里顺序很重要：先 down 容器，再删快照镜像，否则镜像还被容器占用。
 func (s *Scheduler) cleanupContainer(ctx context.Context, st *RunState, logger *slog.Logger) {
 	if st == nil || st.Topology == nil || st.Control == nil {
 		return
 	}
-	taskOK := st.Graph != nil && st.Graph.AllPassed()
 	wantCleanup := s.opts.Cleanup
-	if st.Plan != nil {
-		policy := st.Plan.Guide.Cleanup.OnSuccess
-		if !taskOK {
-			policy = st.Plan.Guide.Cleanup.OnFailure
-		}
-		if policy == "remove" {
-			wantCleanup = true
-		}
+	if s.opts.Config != nil && s.opts.Config.Tools.Runtime.CleanupEnabled() {
+		wantCleanup = true
 	}
 	if !wantCleanup {
-		logger.Info("保留容器与快照（加 --cleanup 可回收）",
+		logger.Info("保留容器与快照（加 --cleanup 或配置 cleanup: remove 可回收）",
 			"project", st.Topology.Project)
 		return
 	}

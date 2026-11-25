@@ -16,7 +16,9 @@ import (
 const (
 	PlannerSystem  = "planner.system.md"
 	PlannerRepair  = "planner.repair.md"
+	PlannerReplan  = "planner.replan.md"
 	WorkerSystem   = "worker.system.md"
+	VerifyDiagnose = "verify.diagnose.md"
 	SubAgentSystem = "shared/subagent.system.md"
 	CompactionNote = "shared/compaction.system.md"
 )

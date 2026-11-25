@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -98,9 +99,18 @@ func ContainerName(project, service string) string {
 	return project + "-" + service
 }
 
+// PortSpec 把发布端口渲染成 compose 的 ports 条目。
+// HostPort 为 0 时只写容器端口，让 docker 自动分配宿主端口。
+func PortSpec(host, containerPort int) string {
+	if host > 0 {
+		return fmt.Sprintf("%d:%d", host, containerPort)
+	}
+	return fmt.Sprintf("%d", containerPort)
+}
+
 // SnapshotTag 返回某个 stage 的快照镜像标签。
-func SnapshotTag(project, stageID string) string {
-	return fmt.Sprintf("envgear-%s-%s", project, stageID)
+func SnapshotTag(project, containerName, stageID string) string {
+	return fmt.Sprintf("envgear-%s-%s-%s", project, containerName, stageID)
 }
 
 // -----------------------------------------------------------------------------
@@ -337,9 +347,13 @@ func (c *ControlPlane) Available(ctx context.Context) error {
 
 // EnsureImage 保证镜像在本地可用。
 //
-// 优先用本地已有镜像；缺失时若配置了镜像加速器，就从加速器拉取再打回原名。
-// 这样计划里可以写标准名（python:3.11-slim），而实际拉取走加速器。
-// 镜像加速器只影响「怎么拿到镜像」，不影响计划内容。
+// 拉取顺序固定为：本地 → 官方 → 加速器。
+//   - 本地已有：直接用
+//   - 官方能拉：拉官方（标准名，无需 tag 回写）
+//   - 官方失败：再试加速器，成功后 tag 回标准名
+//
+// 这样「加速器」只是官方失败后的兜底，而不是唯一入口；
+// 失败时把两次尝试的原因都报出来，便于判断是网络问题还是镜像名写错。
 func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) error {
 	if image == "" {
 		return fmt.Errorf("镜像名为空")
@@ -347,17 +361,28 @@ func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) er
 	if _, err := run(ctx, c.bin(), "image", "inspect", image); err == nil {
 		return nil // 本地已有
 	}
+
+	var failures []string
+
+	if _, err := run(ctx, c.bin(), "pull", image); err == nil {
+		return nil // 官方源拉取成功
+	} else {
+		failures = append(failures, fmt.Sprintf("官方源 %s: %v", image, err))
+	}
+
 	if mirror == "" {
-		return fmt.Errorf("本地没有镜像 %s，且未配置镜像加速器（tools.runtime.image_mirror）", image)
+		return fmt.Errorf("无法获取镜像 %s（未配置镜像加速器 tools.runtime.image_mirror）：%s",
+			image, strings.Join(failures, "；"))
 	}
 
 	mirrorRef := mirrorImageRef(mirror, image)
 	if _, err := run(ctx, c.bin(), "pull", mirrorRef); err != nil {
-		return fmt.Errorf("从加速器拉取 %s 失败: %w", mirrorRef, err)
+		failures = append(failures, fmt.Sprintf("加速器 %s: %v", mirrorRef, err))
+		return fmt.Errorf("无法获取镜像 %s：%s", image, strings.Join(failures, "；"))
 	}
 	if mirrorRef != image {
 		if _, err := run(ctx, c.bin(), "tag", mirrorRef, image); err != nil {
-			return fmt.Errorf("把 %s 标记为 %s 失败: %w", mirrorRef, image, err)
+			return fmt.Errorf("镜像已从加速器拉到 %s，但标记为 %s 失败: %w", mirrorRef, image, err)
 		}
 	}
 	return nil
@@ -374,6 +399,55 @@ func mirrorImageRef(mirror, image string) string {
 }
 
 // run 执行一条 docker 命令并返回合并输出。
+// ExitCode 返回一个已退出容器的退出码；容器仍在运行或不存在时 ok=false。
+func (c *ControlPlane) ExitCode(ctx context.Context, name string) (int, bool) {
+	out, err := run(ctx, c.bin(), "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 2 || fields[0] != "exited" {
+		return 0, false
+	}
+	n, convErr := strconv.Atoi(fields[1])
+	if convErr != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// BuildAndUp 用给定的 compose 文件构建并启动一套服务（用于验证导出的产物）。
+//
+// 与 Prepare 的区别：这里用 `--build`，因为导出的 compose 用 `build:` 指向 Dockerfile，
+// 需要先把镜像构建出来。返回 docker 的输出，便于失败时定位是哪一层出错。
+func (c *ControlPlane) BuildAndUp(ctx context.Context, project, composeFile string) (string, error) {
+	// --progress=plain 是 compose 的**全局**参数（必须放在子命令前），
+	// 用它才能拿到「哪一条 RUN 失败」的可解析日志（默认的 tty 进度不是逐行可读的）。
+	args := []string{"compose", "--progress=plain", "-p", project, "-f", composeFile,
+		"up", "-d", "--build", "--remove-orphans"}
+	out, err := run(ctx, c.bin(), args...)
+	if err != nil {
+		return out, fmt.Errorf("docker %s 失败: %w；输出: %s",
+			strings.Join(args, " "), err, clip(out, 6000))
+	}
+	return out, nil
+}
+
+// CopyFrom 把容器里的一个目录/文件复制到宿主机（导出时捕获派生目录用）。
+func (c *ControlPlane) CopyFrom(ctx context.Context, containerName, srcInContainer, dstOnHost string) error {
+	if _, err := run(ctx, c.bin(), "cp", containerName+":"+srcInContainer, dstOnHost); err != nil {
+		return fmt.Errorf("docker cp %s:%s -> %s 失败: %w", containerName, srcInContainer, dstOnHost, err)
+	}
+	return nil
+}
+
+// DownFile 用给定的 compose 文件回收一套服务。
+func (c *ControlPlane) DownFile(ctx context.Context, project, composeFile string) error {
+	_, err := run(ctx, c.bin(), "compose", "-p", project, "-f", composeFile,
+		"down", "--volumes", "--remove-orphans")
+	return err
+}
+
 func run(ctx context.Context, bin string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.CombinedOutput()

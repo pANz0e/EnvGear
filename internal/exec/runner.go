@@ -79,6 +79,12 @@ func withDefaults(s Spec) Spec {
 // 只处理三种能直接从观测求值的断言：exit_code / stdout_matches / stdout_equals，
 // 外加 negative_check 用的 not_triggered（期望「不触发」= 命令非零退出）。
 // 需要额外探测的条件（如文件存在）应当由计划写成 `test -f /path` 命令。
+//
+// 关于 `stdout_matches` 的一个关键细节：Go 的正则里 `$` 表示「文本结束」，
+// **不会**像 PCRE 那样匹配结尾换行之前的位置。而计划作者（包括模型）几乎
+// 一定会写 `^某个值$`，而命令输出天然带一个换行。如果只按原文匹配，
+// 这类断言会全部误判为失败（实测踩到过：CVE 回调明明打到了，却被判 fail）。
+// 所以这里先按原文匹配，再按「去掉尾部换行」匹配一次。
 func Eval(e contracts.Expect, r Result) (bool, string) {
 	if e.ExitCode != nil && r.ExitCode != *e.ExitCode {
 		reason := fmt.Sprintf("退出码 %d，期望 %d", r.ExitCode, *e.ExitCode)
@@ -92,7 +98,7 @@ func Eval(e contracts.Expect, r Result) (bool, string) {
 		if err != nil {
 			return false, "断言里的正则非法: " + err.Error()
 		}
-		if !re.MatchString(r.Stdout) {
+		if !re.MatchString(r.Stdout) && !re.MatchString(trimTrailingNewlines(r.Stdout)) {
 			return false, fmt.Sprintf("stdout 没有匹配 /%s/", e.StdoutMatches)
 		}
 	}
@@ -113,6 +119,10 @@ func Eval(e contracts.Expect, r Result) (bool, string) {
 	}
 	return true, "ok"
 }
+
+// trimTrailingNewlines 去掉结尾的所有换行符，用于容忍 `^value$` 这类断言。
+// Go 正则里 $ 表示「文本结束」，不会匹配结尾换行之前的位置；而命令输出天然带换行。
+func trimTrailingNewlines(s string) string { return strings.TrimRight(s, "\r\n") }
 
 // summarize 生成「头部 + 尾部」摘要，中间用标记代替。
 func summarize(s string, limit int) string {

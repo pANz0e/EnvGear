@@ -73,142 +73,91 @@ func (r *Report) errf(level, field, format string, args ...any) {
 	r.Issues = append(r.Issues, Issue{Level: level, Field: field, Detail: fmt.Sprintf(format, args...)})
 }
 
+func (r *Report) warnf(field, format string, args ...any) {
+	r.errf("warning", field, format, args...)
+}
+
 // -----------------------------------------------------------------------------
 // 缺省值物化
 // -----------------------------------------------------------------------------
 
 // Normalize 补齐缺省值。
 //
-// 规则：只有「字段为空/零」时才填默认值；模型显式给出的非零值一律尊重。
-// 注意布尔与整数的歧义：这里采用「零值即未设定」的保守规则，
-// 并且对可安全默认的字段（如 allow_network_egress）在提示词里要求模型明确给出。
+// 规则：只有「字段为空/零」时才填默认值，模型显式给出的非零值一律尊重。
+// 布尔字段若要「默认 true」，必须在结构体里用指针 —— 值类型无法区分
+// 「没写」与「写了 false」，那正是 v1 里一堆开关悄悄失效的原因。
 func Normalize(p *Plan) {
-	if p.Guide.SchemaVersion == "" {
-		p.Guide.SchemaVersion = SchemaVersion
-	}
-	if p.Guide.Base.Provider == "" {
-		p.Guide.Base.Provider = "docker"
-	}
-	if p.Guide.Base.Arch == "" {
-		p.Guide.Base.Arch = "amd64"
-	}
-	if p.Guide.Base.NetworkPolicy.Egress == "" {
-		p.Guide.Base.NetworkPolicy.Egress = "allow"
-	}
+	g := &p.Guide
 
-	b := &p.Guide.Budget
-	if b.MaxRounds <= 0 {
-		b.MaxRounds = 30
-	}
-	if b.MaxWallClockSec <= 0 {
-		b.MaxWallClockSec = 1800
-	}
-	if b.MaxCmdsPerStage <= 0 {
-		b.MaxCmdsPerStage = 40
-	}
-	if b.MaxLLMCalls <= 0 {
-		b.MaxLLMCalls = 120
-	}
-	if b.MaxReplans <= 0 {
-		b.MaxReplans = 3
-	}
-	if b.MaxPlanRetries <= 0 {
-		b.MaxPlanRetries = 3
-	}
-
-	e := &p.Guide.Evidence
-	if e.StdoutTailLines <= 0 {
-		e.StdoutTailLines = 80
-	}
-	if e.Dir == "" {
-		e.Dir = "/var/lib/envgear/evidence"
-	}
-
-	n := &p.Guide.Network
-	if n.Mode == "" {
-		n.Mode = "task_bridge"
-	}
-	if n.Name == "" {
-		n.Name = "env"
-	}
-
-	for i := range p.Guide.Targets {
-		t := &p.Guide.Targets[i]
-		if len(t.Command) == 0 {
-			t.Command = []string{"sleep", "infinity"}
-		}
-		if t.Workdir == "" {
-			t.Workdir = "/root"
-		}
-		if t.Resources.CPUs <= 0 {
-			t.Resources.CPUs = 1
-		}
-		if t.Resources.Memory == "" {
-			t.Resources.Memory = "1Gi"
-		}
-		if t.Env == nil {
-			t.Env = map[string]string{}
-		}
-	}
-
-	for i := range p.Guide.Materials {
-		m := &p.Guide.Materials[i]
-		for j := range m.Expose {
-			if m.Expose[j].Mode == "" {
-				m.Expose[j].Mode = "ro"
-			}
-		}
-	}
-
-	for i := range p.Guide.Stages {
-		s := &p.Guide.Stages[i]
-		if s.Action.TimeoutSec <= 0 {
-			s.Action.TimeoutSec = 600
-		}
-		if s.ExpectedPhase == "" {
-			s.ExpectedPhase = "build"
-		}
-		if s.MaxRounds <= 0 {
-			s.MaxRounds = 3
-		}
-	}
-
-	o := &p.Guide.Oracle
-	if o.Fetch.Strategy == "" {
-		o.Fetch.Strategy = "inline"
-	}
-	if o.Runner.TimeoutSec <= 0 {
-		o.Runner.TimeoutSec = 300
-	}
-	if o.InconclusivePolicy == "" {
-		o.InconclusivePolicy = "escalate"
-	}
-	// 验收类型做同义词归一，而不是让模型为一两个词跑一轮修复。
-	switch strings.ToLower(strings.TrimSpace(o.Type)) {
-	case "healthcheck", "health_check", "http", "probe", "smoke":
-		o.Type = "health"
-	case "script", "test", "test-script", "pytest", "unittest", "testcase":
-		o.Type = "test_script"
-	case "exploit", "exp", "run_poc", "poc_script":
-		o.Type = "poc"
-	}
-
-	c := &p.Guide.Cleanup
-	if c.OnSuccess == "" {
-		c.OnSuccess = "keep"
-	}
-	if c.OnFailure == "" {
-		c.OnFailure = "keep"
-	}
-
-	if len(p.Guide.Export.Targets) == 0 {
-		p.Guide.Export.Targets = []string{"dockerfile", "compose"}
+	if g.Version == "" {
+		g.Version = SchemaVersion
 	}
 	if p.Revision <= 0 {
 		p.Revision = 1
 	}
 	if p.Decision == "" {
 		p.Decision = "proceed"
+	}
+	if g.Task.ID == "" {
+		g.Task.ID = p.TaskID
+	}
+	if p.TaskID == "" {
+		p.TaskID = g.Task.ID
+	}
+	if p.Recon.SearchBackend == "" {
+		p.Recon.SearchBackend = "none"
+	}
+
+	for i := range g.Containers {
+		c := &g.Containers[i]
+		if c.Workdir == "" {
+			c.Workdir = "/root"
+		}
+		if c.Resources.CPUs <= 0 {
+			c.Resources.CPUs = 1
+		}
+		if c.Resources.Memory == "" {
+			c.Resources.Memory = "1Gi"
+		}
+		if c.Ports == nil {
+			c.Ports = []int{}
+		}
+		if c.Env == nil {
+			c.Env = map[string]string{}
+		}
+	}
+
+	for i := range g.Mounts {
+		m := &g.Mounts[i]
+		if m.Origin == "" {
+			// 有 sha256 说明是规划期取的外部制品；否则视为用户提供。
+			if m.SHA256 != "" {
+				m.Origin = "fetched"
+			} else {
+				m.Origin = "user"
+			}
+		}
+	}
+
+	if g.Network.Name == "" {
+		g.Network.Name = "tasknet"
+	}
+
+	for i := range g.Stages {
+		s := &g.Stages[i]
+		if s.Phase == "" {
+			s.Phase = "build"
+		}
+		if s.After == nil {
+			s.After = []string{}
+		}
+		if s.PreCheck == nil {
+			// 必须显式存在（可为空数组），否则「重试是否安全」无从判断。
+			s.PreCheck = []Probe{}
+		}
+		if s.MustNot == nil {
+			s.MustNot = []string{}
+		}
 	}
 }
 
@@ -217,287 +166,372 @@ func Normalize(p *Plan) {
 // -----------------------------------------------------------------------------
 
 var (
-	// 探针里出现裸 IP 直连通常是计划缺陷：容器间应走容器名以便验证解析。
-	reIPLiteral = regexp.MustCompile(`\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b`)
-	// localhost / 127.0.0.1 是站内自检，合理，不警告。
-	reLocalCheck = regexp.MustCompile(`(localhost|127\.0\.0\.1|0\.0\.0\.0)`)
+	reFixedTag = regexp.MustCompile(`:[^/]+$`)
 )
 
 // Validate 校验计划。返回的 Report 里 error 表示硬拒绝，warning 表示警告放行。
+//
+// 关键设计：**按 task.kind 分支校验**。
+// cve_repro 与 project_run 的必备字段完全不同，混在一起校验会让两类任务
+// 都收到对方的「不适用」错误。
 func Validate(p *Plan) Report {
 	var r Report
-
 	if p == nil {
 		r.errf("error", "plan", "计划为空")
 		return r
 	}
-	if p.TaskID == "" {
-		r.errf("error", "task_id", "缺少任务标识")
+
+	g := &p.Guide
+
+	if g.Version != SchemaVersion {
+		r.errf("error", "guide.version", "应为 %s，实际 %q", SchemaVersion, g.Version)
 	}
 	switch p.Decision {
 	case "proceed", "need_info", "need_confirmation":
 	default:
-		r.errf("error", "decision", "取值非法: %q（应为 proceed / need_info / need_confirmation）", p.Decision)
+		r.errf("error", "decision", "取值非法: %q", p.Decision)
 	}
 
-	g := &p.Guide
-	if g.SchemaVersion != SchemaVersion {
-		r.errf("error", "guide.schema_version", "应为 %s，实际 %q", SchemaVersion, g.SchemaVersion)
-	}
-	switch g.Task.Kind {
-	case "cve_repro", "project_run":
-	default:
-		r.errf("error", "guide.task.kind", "取值非法: %q（应为 cve_repro 或 project_run）", g.Task.Kind)
-	}
-	if g.Task.Kind == "cve_repro" && strings.TrimSpace(g.Task.Inputs.CVEID) == "" {
-		if p.Decision != "need_info" {
-			r.errf("error", "guide.task.inputs.cve_id",
-				"漏洞复现任务必须给出 CVE 编号；若确实拿不到，decision 应为 need_info")
-		}
-	}
+	// ---- 任务类型分支 ----
+	validateTask(&r, g)
 
-	// 容器
-	if len(g.Targets) == 0 {
-		r.errf("error", "guide.targets", "至少要有一个容器")
+	// ---- 容器 ----
+	containers := map[string]bool{}
+	if len(g.Containers) == 0 {
+		r.errf("error", "guide.containers", "至少要有一个容器")
 	}
-	targets := map[string]bool{}
-	for i, t := range g.Targets {
-		field := fmt.Sprintf("guide.targets[%d]", i)
-		if t.Name == "" {
-			r.errf("error", field+".name", "容器名不能为空")
+	for i, c := range g.Containers {
+		f := fmt.Sprintf("guide.containers[%d]", i)
+		if c.Name == "" {
+			r.errf("error", f+".name", "容器名不能为空")
 			continue
 		}
-		if targets[t.Name] {
-			r.errf("error", field+".name", "容器名重复: %s", t.Name)
+		if containers[c.Name] {
+			r.errf("error", f+".name", "容器名重复: %s", c.Name)
 		}
-		targets[t.Name] = true
-		if t.Image == "" {
-			r.errf("error", field+".image", "缺少基础镜像")
-		} else if strings.HasSuffix(t.Image, ":latest") || !strings.Contains(t.Image, ":") {
-			r.warnf(field+".image", "镜像应固定 tag，避免用 latest 或不带 tag: %s", t.Image)
+		containers[c.Name] = true
+		if c.Image == "" {
+			r.errf("error", f+".image", "缺少基础镜像")
+		} else if !reFixedTag.MatchString(c.Image) {
+			r.warnf(f+".image", "镜像应固定 tag: %s", c.Image)
 		}
 	}
 
-	// 端口与链接
-	ports := map[string]map[int]bool{}
-	for _, t := range g.Targets {
-		m := map[int]bool{}
-		for _, pt := range t.Ports {
-			if pt.Port > 0 {
-				m[pt.Port] = true
+	// ---- 物料挂载 ----
+	mountNames := map[string]bool{}
+	for i, m := range g.Mounts {
+		f := fmt.Sprintf("guide.mounts[%d]", i)
+		if m.Name == "" {
+			r.errf("error", f+".name", "物料名不能为空")
+			continue
+		}
+		if mountNames[m.Name] {
+			r.errf("error", f+".name", "物料名重复: %s", m.Name)
+		}
+		mountNames[m.Name] = true
+		if !containers[m.Container] {
+			r.errf("error", f+".container", "挂载目标容器不存在: %s", m.Container)
+		}
+		if strings.TrimSpace(m.LocalPath) == "" {
+			r.errf("error", f+".local_path", "缺少宿主机路径（用户提供的源码目录，或规划期取得的制品路径）")
+		}
+		if !strings.HasPrefix(m.To, "/") {
+			r.errf("error", f+".to", "容器内挂载路径必须是绝对路径，实际 %q", m.To)
+		}
+		switch m.Origin {
+		case "user", "fetched":
+		default:
+			r.errf("error", f+".origin", "取值非法: %q（应为 user 或 fetched）", m.Origin)
+		}
+		if m.Origin == "fetched" && m.SHA256 == "" {
+			r.warnf(f+".sha256", "外部取得的物料建议给出 sha256，可复现性会更好")
+		}
+		for j, ck := range m.Check {
+			cf := fmt.Sprintf("%s.check[%d]", f, j)
+			if strings.TrimSpace(ck.Cmd) == "" {
+				r.errf("error", cf+".cmd", "挂载校验命令为空")
+			}
+			if ck.Expect.IsEmpty() {
+				r.errf("error", cf+".expect", "挂载校验缺少期望值")
 			}
 		}
-		ports[t.Name] = m
 	}
-	for _, pub := range g.Network.Publish {
-		if pub.Target != "" && !targets[pub.Target] {
-			r.errf("error", "guide.network.publish", "发布端口指向不存在的容器: %s", pub.Target)
+
+	// ---- 网络 ----
+	if strings.TrimSpace(g.Network.Name) == "" {
+		r.errf("error", "guide.network.name", "缺少网络名")
+	}
+	for i, pub := range g.Network.Publish {
+		f := fmt.Sprintf("guide.network.publish[%d]", i)
+		if !containers[pub.Container] {
+			r.errf("error", f+".container", "容器不存在: %s", pub.Container)
 		}
 		if pub.ContainerPort <= 0 {
-			r.errf("error", "guide.network.publish", "容器端口必须为正数（target=%s）", pub.Target)
+			r.errf("error", f+".container_port", "容器端口必须为正数")
 		}
 	}
-	for i, l := range g.Links {
-		field := fmt.Sprintf("guide.links[%d]", i)
-		if !targets[l.From] {
-			r.errf("error", field+".from", "发起方容器不存在: %s", l.From)
+	for i, l := range g.Network.Links {
+		f := fmt.Sprintf("guide.network.links[%d]", i)
+		if !containers[l.From] {
+			r.errf("error", f+".from", "发起方容器不存在: %s", l.From)
 		}
-		if !targets[l.To] {
-			r.errf("error", field+".to", "接收方容器不存在: %s", l.To)
+		if !containers[l.To] {
+			r.errf("error", f+".to", "接收方容器不存在: %s", l.To)
 		}
 		if l.Port <= 0 {
-			r.errf("error", field+".port", "端口必须为正数")
-		} else if m, ok := ports[l.To]; ok && !m[l.Port] {
-			r.errf("error", field+".port",
-				"链路声明的端口 %d 未出现在容器 %s 的 ports 里（会导致探针访问不存在的端口）", l.Port, l.To)
+			r.errf("error", f+".port", "端口必须为正数")
+		} else if !portDeclared(g, l.To, l.Port) {
+			r.errf("error", f+".port",
+				"链路端口 %d 未出现在容器 %s 的 ports 里（探针会访问不存在的端口）", l.Port, l.To)
 		}
 	}
 
-	// 物料
-	materials := map[string]bool{}
-	for i, m := range g.Materials {
-		field := fmt.Sprintf("guide.materials[%d]", i)
-		if m.Name == "" {
-			r.errf("error", field+".name", "物料名不能为空")
-			continue
-		}
-		if materials[m.Name] {
-			r.errf("error", field+".name", "物料名重复: %s", m.Name)
-		}
-		materials[m.Name] = true
-		if m.StagingPath == "" {
-			r.errf("error", field+".staging_path", "缺少宿主机暂存路径（应由 download/git_clone 返回）")
-		}
-		if m.SHA256 == "" {
-			r.warnf(field+".sha256", "未给出 sha256，可复现性会下降（不阻塞执行）")
-		}
-		if len(m.Expose) == 0 {
-			r.errf("error", field+".expose", "至少要给一个挂载目标，否则执行智能体拿不到物料")
-		}
-		for j, ex := range m.Expose {
-			ef := fmt.Sprintf("%s.expose[%d]", field, j)
-			if !targets[ex.Target] {
-				r.errf("error", ef+".target", "挂载目标容器不存在: %s", ex.Target)
-			}
-			if !strings.HasPrefix(ex.To, "/") {
-				r.errf("error", ef+".to", "容器内挂载路径必须是绝对路径，实际 %q", ex.To)
-			}
-			if strings.Contains(ex.To, "://") {
-				r.errf("error", ef+".to", "这里必须是容器内路径，不能是 URL: %s", ex.To)
-			}
-		}
-	}
+	// ---- 里程碑 ----
+	validateStages(&r, g, containers, mountNames)
 
-	// 里程碑
-	if len(g.Stages) == 0 {
-		r.errf("error", "guide.stages", "至少要有一个 stage")
-	}
-	if len(g.Stages) > g.Task.Planning.MaxStageCount && g.Task.Planning.MaxStageCount > 0 {
-		r.warnf("guide.stages", "stage 数量 %d 超过声明的上限 %d（仅提示）",
-			len(g.Stages), g.Task.Planning.MaxStageCount)
-	}
-	stageIDs := map[string]bool{}
-	for _, s := range g.Stages {
-		if s.ID == "" {
-			r.errf("error", "guide.stages", "存在没有 id 的 stage")
-			continue
-		}
-		if stageIDs[s.ID] {
-			r.errf("error", "guide.stages", "stage id 重复: %s", s.ID)
-		}
-		stageIDs[s.ID] = true
-	}
+	// ---- 验收 ----
+	validateAcceptance(&r, g, containers)
 
-	perTargetStages := map[string]int{}
-	for i, s := range g.Stages {
-		field := fmt.Sprintf("guide.stages[%d](%s)", i, s.ID)
-		if s.ID == "" {
-			continue
-		}
-		// 目标容器
-		if s.Target == "" {
-			r.errf("error", field+".target", "缺少执行容器")
-		} else if s.Target != "@control" && !targets[s.Target] {
-			r.errf("error", field+".target", "执行容器不存在: %s", s.Target)
-		} else if s.Target != "@control" {
-			perTargetStages[s.Target]++
-		}
-		// 依赖
-		for _, dep := range s.Depends {
-			if !stageIDs[dep] {
-				r.errf("error", field+".depends", "依赖的 stage 不存在: %s", dep)
-			}
-		}
-		// 探针
-		if len(s.Probe) == 0 {
-			r.errf("error", field+".probe", "必须有至少一条探针，否则无法判定该里程碑是否达成")
-		}
-		for j, pr := range s.Probe {
-			pf := fmt.Sprintf("%s.probe[%d]", field, j)
-			if strings.TrimSpace(pr.Cmd) == "" {
-				r.errf("error", pf+".cmd", "探针命令为空")
-			}
-			if pr.Expect.IsEmpty() {
-				r.errf("error", pf+".expect", "探针缺少期望值，无法判定")
-			}
-			r.checkProbeText(pf, pr.Cmd)
-		}
-		// 前置条件
-		if s.Precondition == nil {
-			r.errf("error", field+".precondition",
-				"缺少 precondition 字段（可以为空数组，但必须存在，否则重试不安全）")
-		}
-		for j, pr := range s.Precondition {
-			pf := fmt.Sprintf("%s.precondition[%d]", field, j)
-			if strings.TrimSpace(pr.Cmd) == "" {
-				r.errf("error", pf+".cmd", "前置检查命令为空")
-			}
-			if pr.Expect.IsEmpty() {
-				r.errf("error", pf+".expect", "前置检查缺少期望值")
-			}
-		}
-		// 动作
-		if strings.TrimSpace(s.Action.Hint) == "" {
-			r.errf("error", field+".action.hint", "缺少执行方向说明")
-		}
-		// 阶段标签
-		switch s.ExpectedPhase {
-		case "build", "runtime", "verify":
-		default:
-			r.errf("error", field+".expected_phase",
-				"取值非法: %q（应为 build / runtime / verify）", s.ExpectedPhase)
-		}
-		// 版本钉引用
-		if name := SourceMaterial(s.VersionPin.Source); name != "" {
-			if !materials[name] {
-				r.errf("error", field+".version_pin.source",
-					"引用了不存在的物料 %q", name)
-			}
-		}
+	// ---- 预算 ----
+	if g.Budget.MaxWallClockSec < 0 {
+		r.errf("error", "guide.budget.max_wall_clock_sec", "不能为负")
 	}
-
-	for target, n := range perTargetStages {
-		if n > 12 {
-			r.warnf("guide.stages", "容器 %s 上有 %d 个 stage，粒度可能切太细（仅提示）", target, n)
-		}
-	}
-
-	// 依赖成环
-	if cyc := findCycle(g.Stages); len(cyc) > 0 {
-		r.errf("error", "guide.stages", "依赖成环: %s", strings.Join(cyc, " -> "))
-	}
-
-	// 验收
-	if g.Oracle.Type == "" {
-		r.errf("error", "guide.oracle.type", "缺少验收类型")
-	} else {
-		switch g.Oracle.Type {
-		case "poc", "test_script", "health":
-		default:
-			r.errf("error", "guide.oracle.type", "取值非法: %q（应为 poc / test_script / health）", g.Oracle.Type)
-		}
-	}
-	if g.Oracle.Runner.Target == "" {
-		r.errf("error", "guide.oracle.runner.target", "缺少执行验收的容器")
-	} else if !targets[g.Oracle.Runner.Target] {
-		r.errf("error", "guide.oracle.runner.target", "容器不存在: %s", g.Oracle.Runner.Target)
-	}
-	if strings.TrimSpace(g.Oracle.Runner.Cmd) == "" {
-		r.errf("error", "guide.oracle.runner.cmd", "缺少验收执行命令")
-	}
-	if g.Oracle.Expect.IsEmpty() {
-		r.errf("error", "guide.oracle.expect",
-			"验收必须给出具体期望值，不能只写「返回 200」这类模糊条件")
-	} else if g.Oracle.Expect.ExitCode != nil && *g.Oracle.Expect.ExitCode == 0 &&
-		g.Oracle.Expect.StdoutMatches == "" && g.Oracle.Expect.StdoutEquals == "" {
-		r.warnf("guide.oracle.expect",
-			"验收只检查退出码 0，可能产生假阳性；建议再加一条 stdout_matches")
-	}
-	switch g.Oracle.InconclusivePolicy {
-	case "escalate", "replan":
-	default:
-		r.errf("error", "guide.oracle.inconclusive_policy",
-			"取值非法: %q（应为 escalate 或 replan）", g.Oracle.InconclusivePolicy)
+	if g.Budget.MaxCmdsPerStage < 0 {
+		r.errf("error", "guide.budget.max_cmds_per_stage", "不能为负")
 	}
 
 	return r
 }
 
-func (r *Report) checkProbeText(field, cmd string) {
-	if reIPLiteral.MatchString(cmd) && !reLocalCheck.MatchString(cmd) {
-		r.warnf(field+".cmd", "探针里用了裸 IP 地址，建议改用容器名以便同时验证网络解析: %s", cmd)
+// validateTask 按 kind 分别校验，并强制「互斥子块」只有一个。
+func validateTask(r *Report, g *Guide) {
+	t := &g.Task
+	if strings.TrimSpace(t.ID) == "" {
+		r.errf("error", "guide.task.id", "缺少任务标识")
+	}
+	if strings.TrimSpace(t.Summary) == "" {
+		r.warnf("guide.task.summary", "建议写一句任务摘要，报告里会显示")
+	}
+
+	switch t.Kind {
+	case "cve_repro":
+		if t.Project != nil {
+			r.errf("error", "guide.task.project",
+				"kind=cve_repro 时不应出现 project 块（两个互斥块只能有一个）")
+		}
+		if t.CVE == nil {
+			r.errf("error", "guide.task.cve", "kind=cve_repro 时必须给出 cve 块")
+			return
+		}
+		c := t.CVE
+		if strings.TrimSpace(c.ID) == "" {
+			r.errf("error", "guide.task.cve.id", "缺少 CVE 编号")
+		} else if !strings.HasPrefix(strings.ToUpper(c.ID), "CVE-") {
+			r.warnf("guide.task.cve.id", "看起来不像 CVE 编号: %s", c.ID)
+		}
+		if strings.TrimSpace(c.Component) == "" {
+			r.errf("error", "guide.task.cve.component", "缺少受影响组件")
+		}
+		if strings.TrimSpace(c.VulnerableVersion) == "" {
+			r.errf("error", "guide.task.cve.vulnerable_version",
+				"必须钉死脆弱版本，否则环境不可复现")
+		}
+		if strings.TrimSpace(c.TriggerPrecondition) == "" {
+			r.errf("error", "guide.task.cve.trigger_precondition",
+				"必须写清触发该漏洞的环境前提（它决定 stage 要配什么）")
+		}
+		if strings.TrimSpace(c.POCSource) == "" {
+			r.warnf("guide.task.cve.poc_source", "建议说明利用代码来源（inline 或物料名）")
+		}
+
+	case "project_run":
+		if t.CVE != nil {
+			r.errf("error", "guide.task.cve",
+				"kind=project_run 时不应出现 cve 块（两个互斥块只能有一个）")
+		}
+		if t.Project == nil {
+			r.errf("error", "guide.task.project", "kind=project_run 时必须给出 project 块")
+			return
+		}
+		pr := t.Project
+		if strings.TrimSpace(pr.Name) == "" {
+			r.errf("error", "guide.task.project.name", "缺少项目名")
+		}
+		if strings.TrimSpace(pr.RunHint) == "" {
+			r.errf("error", "guide.task.project.run_hint",
+				"必须说明怎么启动它（worker 要靠这个判断前台/后台与端口）")
+		}
+		if strings.TrimSpace(pr.Language) == "" {
+			r.warnf("guide.task.project.language", "建议填写语言，便于选基础镜像")
+		}
+
+	default:
+		r.errf("error", "guide.task.kind",
+			"取值非法: %q（应为 cve_repro 或 project_run）", t.Kind)
 	}
 }
 
-func (r *Report) warnf(field, format string, args ...any) {
-	r.errf("warning", field, format, args...)
+func validateStages(r *Report, g *Guide, containers map[string]bool, mounts map[string]bool) {
+	if len(g.Stages) == 0 {
+		r.errf("error", "guide.stages", "至少要有一个 stage")
+		return
+	}
+
+	ids := map[string]bool{}
+	for _, s := range g.Stages {
+		if s.ID == "" {
+			r.errf("error", "guide.stages", "存在没有 id 的 stage")
+			continue
+		}
+		if ids[s.ID] {
+			r.errf("error", "guide.stages", "stage id 重复: %s", s.ID)
+		}
+		ids[s.ID] = true
+	}
+
+	perContainer := map[string]int{}
+	for i, s := range g.Stages {
+		f := fmt.Sprintf("guide.stages[%d](%s)", i, s.ID)
+		if s.ID == "" {
+			continue
+		}
+		if s.Container == "" {
+			r.errf("error", f+".container", "缺少执行容器")
+		} else if s.Container != "@control" {
+			if !containers[s.Container] {
+				r.errf("error", f+".container", "执行容器不存在: %s", s.Container)
+			} else {
+				perContainer[s.Container]++
+			}
+		}
+		for _, a := range s.After {
+			if !ids[a] {
+				r.errf("error", f+".after", "前置 stage 不存在: %s", a)
+			}
+		}
+		if strings.TrimSpace(s.Goal) == "" {
+			r.errf("error", f+".goal", "缺少目标描述")
+		}
+		if strings.TrimSpace(s.Hint) == "" {
+			r.errf("error", f+".hint", "缺少执行方向说明")
+		}
+		switch s.Phase {
+		case "build", "runtime", "verify":
+		default:
+			r.errf("error", f+".phase", "取值非法: %q（应为 build / runtime / verify）", s.Phase)
+		}
+		if len(s.Check) == 0 {
+			r.errf("error", f+".check", "必须有至少一条探针，否则无法判定该里程碑是否达成")
+		}
+		for j, ck := range s.Check {
+			cf := fmt.Sprintf("%s.check[%d]", f, j)
+			if strings.TrimSpace(ck.Cmd) == "" {
+				r.errf("error", cf+".cmd", "探针命令为空")
+			}
+			if ck.Expect.IsEmpty() {
+				r.errf("error", cf+".expect", "探针缺少期望值")
+			}
+		}
+		if s.PreCheck == nil {
+			r.errf("error", f+".pre_check",
+				"缺少 pre_check 字段（可为空数组，但必须存在，否则重试不安全）")
+		}
+		for j, ck := range s.PreCheck {
+			cf := fmt.Sprintf("%s.pre_check[%d]", f, j)
+			if strings.TrimSpace(ck.Cmd) == "" {
+				r.errf("error", cf+".cmd", "前置检查命令为空")
+			}
+			if ck.Expect.IsEmpty() {
+				r.errf("error", cf+".expect", "前置检查缺少期望值")
+			}
+		}
+		if s.Retries < 0 {
+			r.errf("error", f+".retries", "不能为负")
+		}
+		if s.Pin != nil {
+			if s.Pin.Package == "" || s.Pin.Version == "" || s.Pin.From == "" {
+				r.errf("error", f+".pin", "pin 存在时 package/version/from 都必须给出")
+			}
+			if name := MaterialFrom(s.Pin.From); name != "" && !mounts[name] {
+				r.errf("error", f+".pin.from", "引用了不存在的物料 %q", name)
+			}
+		}
+	}
+
+	for c, n := range perContainer {
+		if n > 12 {
+			r.warnf("guide.stages", "容器 %s 上有 %d 个 stage，粒度可能切太细", c, n)
+		}
+	}
+
+	if cyc := findCycle(g.Stages); len(cyc) > 0 {
+		r.errf("error", "guide.stages", "after 成环: %s", strings.Join(cyc, " -> "))
+	}
 }
 
-// findCycle 用深度优先找出依赖环，返回环上的节点（无环返回 nil）。
+func validateAcceptance(r *Report, g *Guide, containers map[string]bool) {
+	a := &g.Acceptance
+	switch a.Kind {
+	case "poc", "script", "health":
+	case "":
+		r.errf("error", "guide.acceptance.kind", "缺少验收类型")
+		return
+	default:
+		r.errf("error", "guide.acceptance.kind", "取值非法: %q（应为 poc / script / health）", a.Kind)
+	}
+	if a.RunIn == "" {
+		r.errf("error", "guide.acceptance.run_in", "缺少执行验收的容器")
+	} else if !containers[a.RunIn] {
+		r.errf("error", "guide.acceptance.run_in", "容器不存在: %s", a.RunIn)
+	}
+	if strings.TrimSpace(a.Cmd) == "" {
+		r.errf("error", "guide.acceptance.cmd", "缺少验收执行命令")
+	}
+	if a.Expect.IsEmpty() {
+		r.errf("error", "guide.acceptance.expect",
+			"验收必须给出具体期望值，不能只写「返回 200」这类模糊条件")
+	} else if a.Expect.ExitCode != nil && *a.Expect.ExitCode == 0 &&
+		a.Expect.StdoutMatches == "" && a.Expect.StdoutEquals == "" {
+		r.warnf("guide.acceptance.expect",
+			"验收只检查退出码 0，可能产生假阳性；建议再加一条 stdout_matches")
+	}
+
+	// 两类任务的验收方式不通用：CVE 用 poc，项目用 script/health。
+	if g.Task.Kind == "cve_repro" && a.Kind != "" && a.Kind != "poc" {
+		r.warnf("guide.acceptance.kind",
+			"漏洞复现任务通常应当用 kind=poc（当前是 %s）", a.Kind)
+	}
+	if g.Task.Kind == "project_run" && a.Kind == "poc" {
+		r.warnf("guide.acceptance.kind",
+			"项目运行任务通常应当用 kind=script 或 health（当前是 poc）")
+	}
+}
+
+func portDeclared(g *Guide, container string, port int) bool {
+	for _, c := range g.Containers {
+		if c.Name != container {
+			continue
+		}
+		for _, p := range c.Ports {
+			if p == port {
+				return true
+			}
+		}
+		// 也允许通过 publish 声明（单容器场景常见）。
+		for _, pub := range g.Network.Publish {
+			if pub.Container == container && pub.ContainerPort == port {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// findCycle 用深度优先找出 after 环，返回环上的节点（无环返回 nil）。
 func findCycle(stages []Stage) []string {
 	graph := map[string][]string{}
 	for _, s := range stages {
-		graph[s.ID] = s.Depends
+		graph[s.ID] = s.After
 	}
 	const (
 		white = 0
@@ -541,10 +575,8 @@ func findCycle(stages []Stage) []string {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if state[id] == white {
-			if dfs(id) {
-				return cycle
-			}
+		if state[id] == white && dfs(id) {
+			return cycle
 		}
 	}
 	return nil

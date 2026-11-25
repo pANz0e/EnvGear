@@ -15,11 +15,22 @@ import (
 // File 是 llm-config.yaml 的根结构。
 type File struct {
 	SchemaVersion string                `yaml:"schema_version"`
+	Paths         PathsConfig           `yaml:"paths"`
 	Providers     []Provider            `yaml:"providers"`
 	Roles         map[string]RoleConfig `yaml:"roles"`
 	Agent         AgentConfig           `yaml:"agent"`
 	Tools         ToolsConfig           `yaml:"tools"`
 	Logging       LoggingConfig         `yaml:"logging"`
+}
+
+// PathsConfig 是产物与日志的落盘位置。
+//
+// 这些路径**由运行侧决定，计划（plan.yaml）不该管**：
+// planner 不知道宿主机文件系统长什么样，让它指定日志目录只会产生无效路径。
+// 每个任务在 OutputDir 下有一个固定结构的子目录（planner/ workers/ evidence/ llm/）。
+type PathsConfig struct {
+	// OutputDir 是任务产物根目录；命令行 --out 可覆盖。
+	OutputDir string `yaml:"output_dir"`
 }
 
 // LoggingConfig 是日志配置。
@@ -175,11 +186,44 @@ type RuntimeCfg struct {
 	MaxParallelWorkers int `yaml:"max_parallel_workers"`
 	// StageMaxRounds 是单个 stage 允许的修复轮次上限（失败后重试的次数）。
 	StageMaxRounds int `yaml:"stage_max_rounds"`
+	// MaxReplans 是任务内允许的局部重规划次数上限（0 表示禁止重规划）。
+	MaxReplans int `yaml:"max_replans"`
 	// SnapshotAfterStage 为 true 时每个 stage 成功后 docker commit 一次。
 	SnapshotAfterStage *bool `yaml:"snapshot_after_stage"`
+	// RollbackOnRetry 为 true 时，某个 stage 重试前先回滚到最近一次成功快照。
+	// 这样重试是「从干净状态重来」，而不是在脏环境上叠加。
+	RollbackOnRetry *bool `yaml:"rollback_on_retry"`
+	// Cleanup 取 keep（默认）或 remove：任务结束后是否回收容器与快照镜像。
+	Cleanup string `yaml:"cleanup"`
 	// ImageMirror 是镜像加速器前缀（例如 docker.m.daocloud.io）。
-	// 本地没有镜像时先从这里拉取再打回标准名；留空则只用本地镜像。
+	// 拉取顺序固定为：本地 → 官方 → 加速器；留空则只试本地与官方。
 	ImageMirror string `yaml:"image_mirror"`
+	// VerifyDiagnosis 为 true 时，任务级验收未通过会额外调一次 LLM 写归因说明。
+	// 它只影响报告，不改变四态判定。
+	VerifyDiagnosis *bool `yaml:"verify_diagnosis"`
+}
+
+// RollbackEnabled 返回是否在重试前回滚（未配置时默认开启）。
+func (r RuntimeCfg) RollbackEnabled() bool {
+	if r.RollbackOnRetry == nil {
+		return true
+	}
+	return *r.RollbackOnRetry
+}
+
+// CleanupEnabled 返回任务结束后是否回收容器与快照镜像。
+//
+// 这是运维决定，不由 planner 写进计划里。
+func (r RuntimeCfg) CleanupEnabled() bool {
+	return strings.EqualFold(strings.TrimSpace(r.Cleanup), "remove")
+}
+
+// VerifyDiagnosisEnabled 返回验收未通过时是否让模型写一段归因说明（默认开启）。
+func (r RuntimeCfg) VerifyDiagnosisEnabled() bool {
+	if r.VerifyDiagnosis == nil {
+		return true
+	}
+	return *r.VerifyDiagnosis
 }
 
 // SnapshotEnabled 返回是否在 stage 成功后拍快照（未配置时默认开启）。
@@ -314,8 +358,14 @@ func (f *File) applyDefaults() {
 	if f.Agent.ToolOutputMaxChar <= 0 {
 		f.Agent.ToolOutputMaxChar = 24000
 	}
+	if f.Tools.Runtime.MaxReplans < 0 {
+		f.Tools.Runtime.MaxReplans = 0
+	}
 	if f.Agent.MaxWallClockS <= 0 {
 		f.Agent.MaxWallClockS = 300
+	}
+	if f.Paths.OutputDir == "" {
+		f.Paths.OutputDir = "runs"
 	}
 	if f.Logging.LLMCalls.MaxLineBytes <= 0 {
 		f.Logging.LLMCalls.MaxLineBytes = 1 << 20

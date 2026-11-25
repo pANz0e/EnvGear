@@ -13,13 +13,13 @@ import (
 func exampleGuide() *Guide {
 	stage := func(id, target string, deps ...string) Stage {
 		return Stage{
-			ID:           id,
-			Target:       target,
-			Depends:      deps,
-			Goal:         "goal-" + id,
-			Precondition: []Probe{},
-			Action:       Action{Hint: "do " + id},
-			Probe: []Probe{{
+			ID:        id,
+			Container: target,
+			After:     deps,
+			Goal:      "goal-" + id,
+			PreCheck:  []Probe{},
+			Hint:      "do " + id,
+			Check: []Probe{{
 				Cmd:    "true",
 				Expect: Expect{ExitCode: intPtr(0)},
 			}},
@@ -216,7 +216,7 @@ func TestBlockDoesNotResurrectPassedNodes(t *testing.T) {
 
 func TestMaterializeRejectsCycle(t *testing.T) {
 	g := exampleGuide()
-	g.Stages[0].Depends = []string{"v4"} // v1 反向依赖 v4，形成环
+	g.Stages[0].After = []string{"v4"} // v1 反向依赖 v4，形成环
 	if _, err := Materialize(g); err == nil {
 		t.Fatal("依赖成环应当报错")
 	} else if !strings.Contains(err.Error(), "成环") {
@@ -226,7 +226,7 @@ func TestMaterializeRejectsCycle(t *testing.T) {
 
 func TestMaterializeRejectsMissingDependency(t *testing.T) {
 	g := exampleGuide()
-	g.Stages[1].Depends = []string{"ghost"}
+	g.Stages[1].After = []string{"ghost"}
 	if _, err := Materialize(g); err == nil {
 		t.Fatal("依赖不存在的节点应当报错")
 	}
@@ -263,6 +263,108 @@ func TestLatestSnapshotTracksOrder(t *testing.T) {
 	graph.MarkPassed("v2", "snap-v2", nil)
 	if got := graph.LatestSnapshot(); got != "snap-v2" {
 		t.Errorf("最近快照应为 snap-v2，实际 %q", got)
+	}
+}
+
+// 回滚点必须按容器取。多容器任务里每个容器进度不同，
+// 拿全局最新快照会把 A 容器回滚到 B 容器的镜像上（实测踩过这个坑）。
+func TestLatestSnapshotInIsPerContainer(t *testing.T) {
+	graph := mustMaterialize(t, exampleGuide())
+
+	for _, id := range []string{"v1", "a1", "v2"} {
+		graph.MarkRunning(id)
+		graph.MarkPassed(id, "snap-"+id, nil)
+	}
+
+	if got := graph.LatestSnapshotIn("victim"); got != "snap-v2" {
+		t.Errorf("victim 的最新快照应为 snap-v2，实际 %q", got)
+	}
+	if got := graph.LatestSnapshotIn("attacker"); got != "snap-a1" {
+		t.Errorf("attacker 的最新快照应为 snap-a1，实际 %q", got)
+	}
+	if got := graph.LatestSnapshotIn("nobody"); got != "" {
+		t.Errorf("没有快照的容器应返回空串，实际 %q", got)
+	}
+	if got := graph.LatestSnapshot(); got != "snap-v2" {
+		t.Errorf("全局最新快照应为 snap-v2，实际 %q", got)
+	}
+}
+
+func TestSnapshotPointsOnlyFromSatisfiedNodes(t *testing.T) {
+	graph := mustMaterialize(t, exampleGuide())
+	graph.MarkRunning("v1")
+	graph.MarkPassed("v1", "snap-v1", nil)
+	graph.MarkRunning("v2")
+	graph.MarkFailed("v2", "boom", nil)
+
+	pts := graph.SnapshotPoints()
+	if len(pts) != 1 || pts[0] != "snap-v1" {
+		t.Errorf("只有已通过节点贡献快照点，实际 %v", pts)
+	}
+}
+
+// ReplaceStages 是原地替换节点集合，所以「拍快照」必须发生在它之前。
+// 这里锁住顺序语义：先 SatisfiedSnapshot → ReplaceStages → Restore，
+// 已通过的里程碑应当原样保留，不能被重做。
+func TestReplanKeepsSatisfiedStages(t *testing.T) {
+	graph := mustMaterialize(t, exampleGuide())
+	for _, id := range []string{"v1", "a1", "v2"} {
+		graph.MarkRunning(id)
+		graph.MarkPassed(id, "snap-"+id, nil)
+	}
+
+	// 模拟重规划：v3 换成 v3b，下游 v4 换成 v4b；v1/v2/a1 定义不变。
+	newStages := []Stage{
+		stageFor("v1", "victim"),
+		stageFor("v2", "victim", "v1"),
+		stageFor("v3b", "victim", "v2"),
+		stageFor("v4b", "victim", "v3b"),
+		stageFor("a1", "attacker"),
+		stageFor("a2", "attacker", "v4b", "a1"),
+	}
+
+	saved := graph.SatisfiedSnapshot()
+	if len(saved) != 3 {
+		t.Fatalf("应当拍下 3 个已满足节点，实际 %d", len(saved))
+	}
+	if err := graph.ReplaceStages(newStages); err != nil {
+		t.Fatalf("替换 stage 定义失败: %v", err)
+	}
+	if graph.AllPassed() {
+		t.Fatal("刚替换完不该是全部通过")
+	}
+
+	kept := graph.Restore(saved)
+	if strings.Join(kept, ",") != "a1,v1,v2" {
+		t.Fatalf("应恢复 a1,v1,v2，实际 %v", kept)
+	}
+	n, _ := graph.Node("v2")
+	if n.State != NodePassed || n.Snapshot != "snap-v2" {
+		t.Errorf("v2 的状态应被恢复，实际 state=%s snapshot=%q", n.State, n.Snapshot)
+	}
+	v3b, _ := graph.Node("v3b")
+	if v3b.State != NodePending {
+		t.Errorf("新节点应为 pending，实际 %s", v3b.State)
+	}
+	if got := ids(graph.Ready()); strings.Join(got, ",") != "v3b" {
+		t.Errorf("v3b 应当就绪（v2 已恢复），实际 %v", got)
+	}
+	if got := graph.LatestSnapshotIn("victim"); got != "snap-v2" {
+		t.Errorf("victim 的回滚点仍应是 snap-v2，实际 %q", got)
+	}
+}
+
+// stageFor 构造一个用于测试的最小 stage。
+func stageFor(id, container string, deps ...string) Stage {
+	return Stage{
+		ID:        id,
+		Container: container,
+		After:     deps,
+		Goal:      "goal-" + id,
+		Hint:      "hint-" + id,
+		Phase:     "build",
+		PreCheck:  []Probe{},
+		Check:     []Probe{{Cmd: "true", Expect: Expect{ExitCode: intPtr(0)}}},
 	}
 }
 

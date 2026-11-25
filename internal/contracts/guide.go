@@ -1,16 +1,23 @@
 // Package contracts 定义智能体之间传递的数据结构。
 //
 // 本包只有数据结构与纯函数校验，不依赖任何其他包，也不调用大模型。
-// 采用「内存格式」：字段是值而非指针，缺省值由 Normalize 补齐，
-// 因此这里的结构体既可以作为反序列化目标，也可以作为运行期对象。
+//
+// schema v2 的取舍：**宁可少一个字段，也不要留一个没人读的字段**。
+// 相对 v1 删掉了 base / evidence / cleanup / export / links(独立段) / oracle(嵌套) 等一大堆，
+// 并把「给人看的备注」与「内核要读的契约」分开（备注在 Plan 上层，契约在 Guide 里）。
 package contracts
 
 import "strings"
 
 // SchemaVersion 是计划中间表示的版本号。
-const SchemaVersion = "guide/v1"
+//
+// v2 与 v1 不兼容：字段被重命名与合并，v1 的计划无法直接读入。
+const SchemaVersion = "guide/v2"
 
 // Plan 是规划器的完整输出（计划包）。
+//
+// 上层字段是「计划元信息 + 给人看的备注」，Guide 是内核真正消费的契约。
+// 这两类刻意放在不同层级，避免再出现「声明了但没人读」的暧昧字段。
 type Plan struct {
 	PlanID         string       `json:"plan_id" yaml:"plan_id"`
 	TaskID         string       `json:"task_id" yaml:"task_id"`
@@ -20,26 +27,25 @@ type Plan struct {
 	Confidence     float64      `json:"confidence" yaml:"confidence"`
 	Assumptions    []Assumption `json:"assumptions" yaml:"assumptions"`
 	OpenQuestions  []string     `json:"open_questions" yaml:"open_questions"`
-	Traceability   []Trace      `json:"traceability" yaml:"traceability"`
-	ReconSummary   ReconSummary `json:"recon_summary" yaml:"recon_summary"`
+	DesignNotes    []DesignNote `json:"design_notes" yaml:"design_notes"`
+	Recon          ReconSummary `json:"recon" yaml:"recon"`
 	Guide          Guide        `json:"guide" yaml:"guide"`
 }
 
 // Assumption 是一条显式记录下来的假设。
 type Assumption struct {
-	ID        string `json:"id" yaml:"id"`
-	Statement string `json:"statement" yaml:"statement"`
-	Basis     string `json:"basis" yaml:"basis"`
-	IfWrong   string `json:"if_wrong" yaml:"if_wrong"`
+	What    string `json:"what" yaml:"what"`
+	Why     string `json:"why" yaml:"why"`
+	IfWrong string `json:"if_wrong" yaml:"if_wrong"`
 }
 
-// Trace 是某个 stage 的设计理由。
-type Trace struct {
+// DesignNote 解释了某个 stage 为什么这么切分。
+type DesignNote struct {
 	Stage string `json:"stage" yaml:"stage"`
 	Why   string `json:"why" yaml:"why"`
 }
 
-// ReconSummary 是规划期侦察的统计，用于解释「计划建立在多少外部信息上」。
+// ReconSummary 是规划期侦察的统计，由系统按实际观测覆盖，不由模型自报。
 type ReconSummary struct {
 	ToolCalls        int      `json:"tool_calls" yaml:"tool_calls"`
 	MaterialsFetched int      `json:"materials_fetched" yaml:"materials_fetched"`
@@ -47,206 +53,181 @@ type ReconSummary struct {
 	SearchQueries    int      `json:"search_queries" yaml:"search_queries"`
 	URLsFetched      int      `json:"urls_fetched" yaml:"urls_fetched"`
 	BlockedAddresses []string `json:"blocked_addresses" yaml:"blocked_addresses"`
-	Degraded         bool     `json:"degraded" yaml:"degraded"`
 }
 
-// Guide 是环境构建计划中间表示。
+// Guide 是内核消费的环境构建契约。
 type Guide struct {
-	SchemaVersion string     `json:"schema_version" yaml:"schema_version"`
-	Task          Task       `json:"task" yaml:"task"`
-	Base          Base       `json:"base" yaml:"base"`
-	Budget        Budget     `json:"budget" yaml:"budget"`
-	Evidence      Evidence   `json:"evidence" yaml:"evidence"`
-	Materials     []Material `json:"materials" yaml:"materials"`
-	Network       Network    `json:"network" yaml:"network"`
-	Targets       []Target   `json:"targets" yaml:"targets"`
-	Links         []Link     `json:"links" yaml:"links"`
-	Stages        []Stage    `json:"stages" yaml:"stages"`
-	Oracle        Oracle     `json:"oracle" yaml:"oracle"`
-	Cleanup       Cleanup    `json:"cleanup" yaml:"cleanup"`
-	Export        Export     `json:"export" yaml:"export"`
+	Version    string      `json:"version" yaml:"version"`
+	Task       Task        `json:"task" yaml:"task"`
+	Containers []Container `json:"containers" yaml:"containers"`
+	Mounts     []Mount     `json:"mounts" yaml:"mounts"`
+	Network    Network     `json:"network" yaml:"network"`
+	Stages     []Stage     `json:"stages" yaml:"stages"`
+	Acceptance Acceptance  `json:"acceptance" yaml:"acceptance"`
+	Budget     Budget      `json:"budget" yaml:"budget"`
 }
 
-// Task 描述这次任务是什么。
+// Task 描述这次任务是什么。两类任务用互斥子块，字段不会互相污染。
 type Task struct {
-	TaskID   string   `json:"task_id" yaml:"task_id"`
-	Kind     string   `json:"kind" yaml:"kind"`
-	Summary  string   `json:"summary" yaml:"summary"`
-	RawInput string   `json:"raw_input" yaml:"raw_input"`
-	Inputs   Inputs   `json:"inputs" yaml:"inputs"`
-	Planning Planning `json:"planning" yaml:"planning"`
+	ID      string `json:"id" yaml:"id"`
+	Kind    string `json:"kind" yaml:"kind"` // cve_repro | project_run
+	Summary string `json:"summary" yaml:"summary"`
+	// CVE 仅 kind=cve_repro 时出现；project_run 时必须为空。
+	CVE *CVETask `json:"cve,omitempty" yaml:"cve,omitempty"`
+	// Project 仅 kind=project_run 时出现；cve_repro 时必须为空。
+	Project *ProjectTask `json:"project,omitempty" yaml:"project,omitempty"`
 }
 
-// Inputs 是结构化输入。
-type Inputs struct {
-	CVEID            string `json:"cve_id" yaml:"cve_id"`
-	Component        string `json:"component" yaml:"component"`
-	AffectedVersions string `json:"affected_versions" yaml:"affected_versions"`
-	RepoURL          string `json:"repo_url" yaml:"repo_url"`
-	Commit           string `json:"commit" yaml:"commit"`
-	Language         string `json:"language" yaml:"language"`
-	RunHint          string `json:"run_hint" yaml:"run_hint"`
+// CVETask 是漏洞复现任务专属信息。缺任何一项都不可复现。
+type CVETask struct {
+	ID        string `json:"id" yaml:"id"` // CVE 编号
+	Component string `json:"component" yaml:"component"`
+	// VulnerableVersion 是必须钉死的脆弱版本。
+	VulnerableVersion string `json:"vulnerable_version" yaml:"vulnerable_version"`
+	// PatchVersion 可选，用于「修复版本上必须不触发」的差分验证。
+	PatchVersion string `json:"patch_version,omitempty" yaml:"patch_version,omitempty"`
+	// TriggerPrecondition 是复现该漏洞必须满足的环境前提，例如
+	// 「mod_cgi 已加载且根目录 Require all granted」。它决定了 stage 要配什么。
+	TriggerPrecondition string `json:"trigger_precondition" yaml:"trigger_precondition"`
+	// POCSource 说明利用代码从哪来：inline（写在 acceptance.cmd 里）或物料名。
+	POCSource string `json:"poc_source" yaml:"poc_source"`
 }
 
-// Planning 是规划自由度与约束。
-type Planning struct {
-	AllowAutofill      bool `json:"allow_autofill" yaml:"allow_autofill"`
-	MaxStageCount      int  `json:"max_stage_count" yaml:"max_stage_count"`
-	AllowNetworkEgress bool `json:"allow_network_egress" yaml:"allow_network_egress"`
-}
-
-// Base 是运行基座。
-type Base struct {
-	Provider      string        `json:"provider" yaml:"provider"`
-	Arch          string        `json:"arch" yaml:"arch"`
-	NetworkPolicy NetworkPolicy `json:"network_policy" yaml:"network_policy"`
-}
-
-// NetworkPolicy 是全局网络策略。
-type NetworkPolicy struct {
-	Egress string `json:"egress" yaml:"egress"`
-}
-
-// Budget 是收敛预算。
-type Budget struct {
-	MaxRounds       int `json:"max_rounds" yaml:"max_rounds"`
-	MaxWallClockSec int `json:"max_wall_clock_sec" yaml:"max_wall_clock_sec"`
-	MaxCmdsPerStage int `json:"max_cmds_per_stage" yaml:"max_cmds_per_stage"`
-	MaxLLMCalls     int `json:"max_llm_calls" yaml:"max_llm_calls"`
-	MaxReplans      int `json:"max_replans" yaml:"max_replans"`
-	MaxPlanRetries  int `json:"max_plan_retries" yaml:"max_plan_retries"`
-}
-
-// Evidence 是证据采集策略。
-type Evidence struct {
-	StdoutTailLines  int    `json:"stdout_tail_lines" yaml:"stdout_tail_lines"`
-	KeepFullLog      bool   `json:"keep_full_log" yaml:"keep_full_log"`
-	CaptureArtifacts bool   `json:"capture_artifacts" yaml:"capture_artifacts"`
-	Dir              string `json:"dir" yaml:"dir"`
-}
-
-// Material 是规划期取得的物料。
-//
-// 两个路径必须分清：
-//   - StagingPath：宿主机暂存区位置，只有控制面读
-//   - Expose[].To：容器内挂载路径，执行智能体与探针只认这个
-type Material struct {
-	Name        string   `json:"name" yaml:"name"`
-	Kind        string   `json:"kind" yaml:"kind"`
-	StagingPath string   `json:"staging_path" yaml:"staging_path"`
-	SHA256      string   `json:"sha256" yaml:"sha256"`
-	SizeBytes   int64    `json:"size_bytes" yaml:"size_bytes"`
-	Origin      Origin   `json:"origin" yaml:"origin"`
-	Expose      []Expose `json:"expose" yaml:"expose"`
-	Verify      []Probe  `json:"verify" yaml:"verify"`
-}
-
-// Origin 是物料来源，仅供审计与溯源。
-type Origin struct {
-	URL       string `json:"url" yaml:"url"`
-	Ref       string `json:"ref" yaml:"ref"`
-	Tool      string `json:"tool" yaml:"tool"`
-	FetchedAt string `json:"fetched_at" yaml:"fetched_at"`
-}
-
-// Expose 是把物料挂给某个容器。
-type Expose struct {
-	Target string `json:"target" yaml:"target"`
-	To     string `json:"to" yaml:"to"`
-	Mode   string `json:"mode" yaml:"mode"`
-}
-
-// Network 是拓扑声明。
-type Network struct {
-	Mode         string `json:"mode" yaml:"mode"`
+// ProjectTask 是项目运行任务专属信息。
+type ProjectTask struct {
 	Name         string `json:"name" yaml:"name"`
-	InternalOnly bool   `json:"internal_only" yaml:"internal_only"`
-	Publish      []Port `json:"publish" yaml:"publish"`
+	Language     string `json:"language" yaml:"language"`
+	BuildSystem  string `json:"build_system" yaml:"build_system"`
+	RunHint      string `json:"run_hint" yaml:"run_hint"`
+	HealthTarget string `json:"health_target" yaml:"health_target"`
 }
 
-// Port 是一个端口声明。
-type Port struct {
-	Target        string `json:"target" yaml:"target"`
-	HostPort      int    `json:"host_port" yaml:"host_port"`
-	ContainerPort int    `json:"container_port" yaml:"container_port"`
-	Port          int    `json:"port,omitempty" yaml:"port,omitempty"`
-	Protocol      string `json:"protocol,omitempty" yaml:"protocol,omitempty"`
-}
-
-// Target 是一个容器。
-type Target struct {
-	Name       string            `json:"name" yaml:"name"`
-	Role       string            `json:"role" yaml:"role"`
-	Image      string            `json:"image" yaml:"image"`
-	Command    []string          `json:"command" yaml:"command"`
-	Workdir    string            `json:"workdir" yaml:"workdir"`
-	Resources  Resources         `json:"resources" yaml:"resources"`
-	Ports      []Port            `json:"ports" yaml:"ports"`
-	Env        map[string]string `json:"env" yaml:"env"`
-	DependsOn  []string          `json:"depends_on" yaml:"depends_on"`
-	ReadyProbe Probe             `json:"ready_probe" yaml:"ready_probe"`
+// Container 是一个要运行的容器。
+type Container struct {
+	Name      string            `json:"name" yaml:"name"`
+	Image     string            `json:"image" yaml:"image"`
+	Role      string            `json:"role" yaml:"role"`
+	Workdir   string            `json:"workdir,omitempty" yaml:"workdir,omitempty"`
+	Ports     []int             `json:"ports,omitempty" yaml:"ports,omitempty"`
+	Env       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Resources Resources         `json:"resources,omitempty" yaml:"resources,omitempty"`
+	// ReadyCheck 作用于**纯净镜像**，只能写官方镜像上必然成立的条件。
+	ReadyCheck *Probe `json:"ready_check,omitempty" yaml:"ready_check,omitempty"`
+	// StartAfter 仅用于导出 compose 时的启动顺序提示，执行阶段不影响派发。
+	StartAfter []string `json:"start_after,omitempty" yaml:"start_after,omitempty"`
 }
 
 // Resources 是资源配额。
 type Resources struct {
-	CPUs   int    `json:"cpus" yaml:"cpus"`
-	Memory string `json:"memory" yaml:"memory"`
+	CPUs   int    `json:"cpus,omitempty" yaml:"cpus,omitempty"`
+	Memory string `json:"memory,omitempty" yaml:"memory,omitempty"`
 }
 
-// Link 是容器间通信的语义声明。
+// Mount 是一份挂给某个容器的物料。
+//
+// v1 里 materials + expose 是两个概念，v2 合并成一个「物料-挂载」条目：
+// 一条声明同时说清「哪份物料、挂给谁、挂到哪」。
+// 同一份物料要挂给多个容器，就写多条。
+type Mount struct {
+	Name      string `json:"name" yaml:"name"`
+	Container string `json:"container" yaml:"container"`
+	LocalPath string `json:"local_path" yaml:"local_path"`
+	To        string `json:"to" yaml:"to"`
+	// Readonly 用指针：nil 视为 true（默认保护物料不被就地修改），显式 false 才可写。
+	Readonly *bool  `json:"readonly,omitempty" yaml:"readonly,omitempty"`
+	SHA256   string `json:"sha256,omitempty" yaml:"sha256,omitempty"`
+	// Origin 说明物料来源：user（用户提供的源码/文件）或 fetched（规划期从外部取得）。
+	Origin string  `json:"origin" yaml:"origin"`
+	Check  []Probe `json:"check,omitempty" yaml:"check,omitempty"`
+}
+
+// IsReadonly 返回该挂载是否只读（未配置时默认只读）。
+func (m Mount) IsReadonly() bool {
+	if m.Readonly == nil {
+		return true
+	}
+	return *m.Readonly
+}
+
+// Network 是容器拓扑与互通声明。
+type Network struct {
+	Name    string    `json:"name" yaml:"name"`
+	Publish []Publish `json:"publish,omitempty" yaml:"publish,omitempty"`
+	Links   []Link    `json:"links,omitempty" yaml:"links,omitempty"`
+}
+
+// Publish 把容器端口映射到宿主机；HostPort 为 0 表示自动分配。
+type Publish struct {
+	Container     string `json:"container" yaml:"container"`
+	HostPort      int    `json:"host_port" yaml:"host_port"`
+	ContainerPort int    `json:"container_port" yaml:"container_port"`
+}
+
+// Link 声明容器间通信（端口一致性校验 + 给 worker 的访问提示）。
 type Link struct {
-	From     string `json:"from" yaml:"from"`
-	To       string `json:"to" yaml:"to"`
-	Protocol string `json:"protocol" yaml:"protocol"`
-	Port     int    `json:"port" yaml:"port"`
-	Alias    string `json:"alias" yaml:"alias"`
+	From  string `json:"from" yaml:"from"`
+	To    string `json:"to" yaml:"to"`
+	Port  int    `json:"port" yaml:"port"`
+	Alias string `json:"alias,omitempty" yaml:"alias,omitempty"`
 }
 
-// Stage 是一个可验证里程碑。
+// Stage 是一个可验证的里程碑。
 type Stage struct {
-	ID            string     `json:"id" yaml:"id"`
-	Target        string     `json:"target" yaml:"target"`
-	Depends       []string   `json:"depends" yaml:"depends"`
-	Goal          string     `json:"goal" yaml:"goal"`
-	VersionPin    VersionPin `json:"version_pin" yaml:"version_pin"`
-	Precondition  []Probe    `json:"precondition" yaml:"precondition"`
-	Action        Action     `json:"action" yaml:"action"`
-	ExpectedPhase string     `json:"expected_phase" yaml:"expected_phase"`
-	Probe         []Probe    `json:"probe" yaml:"probe"`
-	Artifacts     []string   `json:"artifacts" yaml:"artifacts"`
-	InspectHints  []string   `json:"inspect_hints" yaml:"inspect_hints"`
-	MaxRounds     int        `json:"max_rounds" yaml:"max_rounds"`
+	ID        string   `json:"id" yaml:"id"`
+	Container string   `json:"container" yaml:"container"` // 容器名，或 @control
+	After     []string `json:"after" yaml:"after"`         // 前置 stage id
+	Goal      string   `json:"goal" yaml:"goal"`
+	// Pin 可选：需要钉版本时给出。
+	Pin *VersionPin `json:"pin,omitempty" yaml:"pin,omitempty"`
+	// PreCheck 是幂等前置检查；全部满足则整段跳过。
+	PreCheck []Probe  `json:"pre_check" yaml:"pre_check"`
+	Hint     string   `json:"hint" yaml:"hint"`
+	MustNot  []string `json:"must_not,omitempty" yaml:"must_not,omitempty"`
+	// Phase 取 build / runtime / verify，决定导出时落到 Dockerfile 的哪一段。
+	Phase string `json:"phase" yaml:"phase"`
+	// Check 是探针；必须全部通过（soft 除外）才算这个里程碑达成。
+	Check []Probe `json:"check" yaml:"check"`
+	// Retries 是该里程碑失败后允许的重试轮次。
+	Retries int `json:"retries,omitempty" yaml:"retries,omitempty"`
 }
 
 // VersionPin 把版本钉死。
 type VersionPin struct {
 	Package string `json:"package" yaml:"package"`
 	Version string `json:"version" yaml:"version"`
-	// Source 取值约定："material:<物料名>" 或 "apt:..." / "pypi" / "npm" / "go"
-	Source string `json:"source" yaml:"source"`
-	Verify Probe  `json:"verify" yaml:"verify"`
+	// From 取值约定："material:<物料名>" 或 "apt:<仓库>" / "pypi" / "npm" / "go"。
+	From string `json:"from" yaml:"from"`
 }
 
-// Action 是给执行智能体的方向说明（不是命令）。
-type Action struct {
-	Hint        string   `json:"hint" yaml:"hint"`
-	Constraints []string `json:"constraints" yaml:"constraints"`
-	TimeoutSec  int      `json:"timeout_sec" yaml:"timeout_sec"`
+// Acceptance 是任务级验收：跑一次，判定「任务目标是否达成」。
+//
+// kind 决定语义，字段是扁平的，避免 v1 那种嵌套三层还带一堆未启用开关。
+type Acceptance struct {
+	Kind   string `json:"kind" yaml:"kind"` // poc | script | health
+	RunIn  string `json:"run_in" yaml:"run_in"`
+	Cmd    string `json:"cmd" yaml:"cmd"`
+	Expect Expect `json:"expect" yaml:"expect"`
+	// NegativeOnImage 可选：同一命令在这个镜像（修复版）上必须不触发。
+	NegativeOnImage string `json:"negative_on_image,omitempty" yaml:"negative_on_image,omitempty"`
+}
+
+// Budget 是任务级预算。
+type Budget struct {
+	MaxWallClockSec int `json:"max_wall_clock_sec,omitempty" yaml:"max_wall_clock_sec,omitempty"`
+	MaxCmdsPerStage int `json:"max_cmds_per_stage,omitempty" yaml:"max_cmds_per_stage,omitempty"`
 }
 
 // Probe 是一条机器可判定的检查。
 type Probe struct {
 	Cmd    string `json:"cmd" yaml:"cmd"`
 	Expect Expect `json:"expect" yaml:"expect"`
-	Soft   bool   `json:"soft" yaml:"soft"`
+	Soft   bool   `json:"soft,omitempty" yaml:"soft,omitempty"`
 }
 
 // Expect 是断言。用指针区分「没写」与「写了 0」。
 //
-// 只保留三种能直接从「一次执行的观测」求值的断言：
-// exit_code、stdout_matches、stdout_equals。
-// 「文件是否存在」这类需要额外探测的条件请直接写成 cmd: test -f /path，
-// 不要为断言类型引入第二套执行机制。
+// 只保留能直接从一次执行观测求值的断言；需要额外探测的条件
+// （如文件是否存在）请写成 `test -f /path` 再看 exit_code。
 type Expect struct {
 	ExitCode      *int   `json:"exit_code,omitempty" yaml:"exit_code,omitempty"`
 	StdoutMatches string `json:"stdout_matches,omitempty" yaml:"stdout_matches,omitempty"`
@@ -260,59 +241,11 @@ func (e Expect) IsEmpty() bool {
 		e.NotTriggered == nil
 }
 
-// Oracle 是任务级验收。
-type Oracle struct {
-	Type               string        `json:"type" yaml:"type"`
-	Ref                string        `json:"ref" yaml:"ref"`
-	Fetch              OracleFetch   `json:"fetch" yaml:"fetch"`
-	Runner             OracleRunner  `json:"runner" yaml:"runner"`
-	Expect             Expect        `json:"expect" yaml:"expect"`
-	NegativeCheck      NegativeCheck `json:"negative_check" yaml:"negative_check"`
-	InconclusivePolicy string        `json:"inconclusive_policy" yaml:"inconclusive_policy"`
-}
-
-// OracleFetch 说明验收物料从哪里来。
-type OracleFetch struct {
-	Strategy string `json:"strategy" yaml:"strategy"`
-	Detail   string `json:"detail" yaml:"detail"`
-}
-
-// OracleRunner 说明在哪里执行验收。
-type OracleRunner struct {
-	Target     string `json:"target" yaml:"target"`
-	Cmd        string `json:"cmd" yaml:"cmd"`
-	TimeoutSec int    `json:"timeout_sec" yaml:"timeout_sec"`
-}
-
-// NegativeCheck 是差分验证开关（本版本不启用）。
-type NegativeCheck struct {
-	Enabled            bool   `json:"enabled" yaml:"enabled"`
-	TargetImage        string `json:"target_image" yaml:"target_image"`
-	ExpectNotTriggered bool   `json:"expect_not_triggered" yaml:"expect_not_triggered"`
-}
-
-// Cleanup 是回收策略。
-//
-// SnapshotAfterStage 用指针：nil 表示「计划没意见，按运行侧配置走」，
-// 显式 true/false 才覆盖配置。值类型无法区分这两者。
-type Cleanup struct {
-	OnSuccess          string `json:"on_success" yaml:"on_success"`
-	OnFailure          string `json:"on_failure" yaml:"on_failure"`
-	SnapshotAfterStage *bool  `json:"snapshot_after_stage,omitempty" yaml:"snapshot_after_stage,omitempty"`
-	SnapshotKeep       int    `json:"snapshot_keep" yaml:"snapshot_keep"`
-}
-
-// Export 是交付物导出。
-type Export struct {
-	Targets     []string `json:"targets" yaml:"targets"`
-	RecipeCache bool     `json:"recipe_cache" yaml:"recipe_cache"`
-}
-
-// SourceMaterial 从 version_pin.source 里取出物料名（若非 material 形式返回空串）。
-func SourceMaterial(source string) string {
+// MaterialFrom 从 pin.from 里取出物料名（若非 material 形式返回空串）。
+func MaterialFrom(from string) string {
 	const prefix = "material:"
-	if strings.HasPrefix(source, prefix) {
-		return strings.TrimSpace(strings.TrimPrefix(source, prefix))
+	if strings.HasPrefix(from, prefix) {
+		return strings.TrimSpace(strings.TrimPrefix(from, prefix))
 	}
 	return ""
 }

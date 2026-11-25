@@ -32,6 +32,40 @@ type Tool interface {
 	Slow() bool
 }
 
+// Meta 是工具可选回传的结构化元数据（例如 shell 的退出码）。
+//
+// 为什么需要：工具返回值是给人/模型看的文本，但调度器需要**机械可判**的事实
+// （命令成功了吗、超时了吗、日志在哪）。让工具顺带写进 Meta，就不必去解析文本。
+//
+// 用法：调用方把 Meta 放进 ctx，工具通过 MetaFrom 取到并写入。
+// 每次工具调用一个独立的 Meta，天然并发安全。
+type Meta map[string]string
+
+type metaCtxKey struct{}
+
+// WithMeta 把 Meta 挂到 ctx 上。
+func WithMeta(ctx context.Context, m Meta) context.Context {
+	if m == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, metaCtxKey{}, m)
+}
+
+// MetaFrom 取回 Meta；没有则返回 nil。
+func MetaFrom(ctx context.Context) Meta {
+	if v, ok := ctx.Value(metaCtxKey{}).(Meta); ok {
+		return v
+	}
+	return nil
+}
+
+// SetMeta 是工具侧写元数据的便捷方法（ctx 上没有 Meta 时静默忽略）。
+func SetMeta(ctx context.Context, key, value string) {
+	if m := MetaFrom(ctx); m != nil {
+		m[key] = value
+	}
+}
+
 // Limits 是工具层的成本闸门。
 type Limits struct {
 	MaxFetchBytes      int64

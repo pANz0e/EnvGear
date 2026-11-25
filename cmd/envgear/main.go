@@ -44,6 +44,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
 			os.Exit(1)
 		}
+	case "reexport":
+		if err := runReexport(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
+			os.Exit(1)
+		}
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -122,9 +127,10 @@ func runPlan(args []string) error {
 	taskID := fs.String("id", "", "任务标识")
 	source := fs.String("source", "", "已提供的源码目录")
 	allowAutofill := fs.Bool("allow-autofill", true, "缺失信息时允许自动假设")
-	outDir := fs.String("out", "runs", "产出目录")
+	outDir := fs.String("out", "", "产出目录")
 	planFile := fs.String("plan", "", "直接加载已有计划文件，跳过规划（便于反复调执行阶段）")
 	cleanup := fs.Bool("cleanup", false, "结束(无论成败)时回收容器与快照镜像")
+	maxWall := fs.Int("max-wall-clock", 0, "覆盖计划里的任务墙钟秒数（0 = 用计划里的值）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -157,8 +163,16 @@ func runPlan(args []string) error {
 		id = "task-" + time.Now().Format("20060102-150405")
 	}
 
+	// 先加载配置：产物根目录可能来自配置（paths.output_dir），
+	// 在决定 run.log 放哪之前就得知道它。
+	cfg, err := config.Load(c.configPath)
+	if err != nil {
+		return err
+	}
+	outRoot := resolveOutDir(*outDir, cfg)
+
 	// 日志同时写 stderr 与任务目录下的 run.log。
-	logFile, err := openLogFile(*outDir, id)
+	logFile, err := openLogFile(outRoot, id)
 	if err != nil {
 		return err
 	}
@@ -169,16 +183,12 @@ func runPlan(args []string) error {
 	))
 	slog.SetDefault(logger)
 
-	cfg, err := config.Load(c.configPath)
-	if err != nil {
-		return err
-	}
 	resolved, err := cfg.Resolve("planner", c.provider, c.model, c.apiKey)
 	if err != nil {
 		return fmt.Errorf("解析 planner 配置失败: %w\n提示：请设置环境变量 %s，或用 --api-key 临时提供",
 			err, apiKeyHint(cfg))
 	}
-	logger.Info("配置就绪", "planner", resolved.Summary())
+	logger.Info("配置就绪", "planner", resolved.Summary(), "out_dir", outRoot)
 
 	pro := prompts.New(c.promptsDir)
 	if pro.OverrideDir() == "" {
@@ -191,17 +201,18 @@ func runPlan(args []string) error {
 	defer stop()
 
 	sch := scheduler.New(scheduler.Options{
-		Config:         cfg,
-		Resolved:       resolved,
-		Prompts:        pro,
-		Logger:         logger,
-		OutDir:         *outDir,
-		ConfigPath:     c.configPath,
-		PromptsDir:     c.promptsDir,
-		SkipChecks:     c.skipChecks,
-		Cleanup:        *cleanup,
-		PlanFile:       *planFile,
-		RequireRuntime: c.requireRuntime,
+		Config:          cfg,
+		Resolved:        resolved,
+		Prompts:         pro,
+		Logger:          logger,
+		OutDir:          outRoot,
+		ConfigPath:      c.configPath,
+		PromptsDir:      c.promptsDir,
+		SkipChecks:      c.skipChecks,
+		Cleanup:         *cleanup,
+		PlanFile:        *planFile,
+		MaxWallClockSec: *maxWall,
+		RequireRuntime:  c.requireRuntime,
 	})
 
 	task := &scheduler.Task{
@@ -219,17 +230,69 @@ func runPlan(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "\n完成，耗时 %s\n", elapsed)
 	fmt.Fprintf(os.Stderr, "产出目录: %s\n", state.OutDir)
-	fmt.Fprintf(os.Stderr, "  plan.json     机器可读计划\n")
-	fmt.Fprintf(os.Stderr, "  plan.yaml     人类可读计划\n")
+	fmt.Fprintf(os.Stderr, "  plan.json     机器可读计划（v2）\n")
 	fmt.Fprintf(os.Stderr, "  summary.md    摘要报告\n")
-	fmt.Fprintf(os.Stderr, "  transcript.json  完整对话转录\n")
-	fmt.Fprintf(os.Stderr, "  tool_calls.jsonl 工具调用记录\n")
+	fmt.Fprintf(os.Stderr, "  planner/      规划器会话与工具调用\n")
+	fmt.Fprintf(os.Stderr, "  workers/      各容器的会话、命令输出与日志\n")
+	fmt.Fprintf(os.Stderr, "  evidence/     探针证据\n")
+	fmt.Fprintf(os.Stderr, "  recipe.jsonl  构建配方（翻译 Dockerfile 用）\n")
 	if state.Plan != nil {
 		fmt.Fprintf(os.Stderr, "\n处置建议: %s\n", state.Plan.Decision)
 		fmt.Fprintf(os.Stderr, "容器 %d 个，物料 %d 份，里程碑 %d 个\n",
-			len(state.Plan.Guide.Targets), len(state.Plan.Guide.Materials), len(state.Plan.Guide.Stages))
+			len(state.Plan.Guide.Containers), len(state.Plan.Guide.Mounts), len(state.Plan.Guide.Stages))
 		if n := len(state.PlanWarnings); n > 0 {
 			fmt.Fprintf(os.Stderr, "计划警告 %d 条（见 summary.md）\n", n)
+		}
+	}
+	return nil
+}
+
+// runReexport 只重跑「导出 + 导出验证」，复用已有的 plan.json 与 recipe.jsonl。
+//
+// 这是给翻译逻辑做迭代用的：不必重新规划、重新起容器、重新跑一遍里程碑。
+func runReexport(args []string) error {
+	fs := flag.NewFlagSet("reexport", flag.ExitOnError)
+	var c commonFlags
+	addCommonFlags(fs, &c)
+	runDir := fs.String("run", "", "已完成任务的产出目录（含 plan.json 与 recipe.jsonl）")
+	phases := fs.String("phases", "export,verify-export", "要重跑的阶段（逗号分隔）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *runDir == "" {
+		return fmt.Errorf("必须指定 --run <产出目录>")
+	}
+
+	cfg, err := config.Load(c.configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := cfg.Resolve("planner", c.provider, c.model, c.apiKey)
+	if err != nil {
+		return fmt.Errorf("解析配置失败: %w", err)
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr,
+		&slog.HandlerOptions{Level: parseLevel(c.logLevel)}))
+
+	st, err := scheduler.LoadRunState(*runDir, cfg, logger)
+	if err != nil {
+		return err
+	}
+	pro := prompts.New(c.promptsDir)
+	sch := scheduler.New(scheduler.Options{
+		Config: cfg, Resolved: resolved, Prompts: pro, Logger: logger, OutDir: *runDir,
+	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := sch.RunPhases(ctx, st, strings.Split(*phases, ",")...); err != nil {
+		return err
+	}
+	if st.Export != nil {
+		fmt.Fprintf(os.Stderr, "\n导出目录: %s\n", st.Export.Dir)
+		fmt.Fprintf(os.Stderr, "验证通过: %v\n", st.Export.Verified)
+		if st.Export.Failure != "" {
+			fmt.Fprintf(os.Stderr, "失败原因: %s\n", st.Export.Failure)
 		}
 	}
 	return nil
@@ -299,6 +362,17 @@ func apiKeyHint(cfg *config.File) string {
 		return p.APIKeyEnv
 	}
 	return "该服务商的 api_key_env"
+}
+
+// resolveOutDir 决定任务产物根目录：命令行优先，其次配置 paths.output_dir，最后回退 runs。
+func resolveOutDir(flagValue string, cfg *config.File) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if cfg != nil && cfg.Paths.OutputDir != "" {
+		return cfg.Paths.OutputDir
+	}
+	return "runs"
 }
 
 func openLogFile(outDir, id string) (*os.File, error) {

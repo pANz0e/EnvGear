@@ -87,6 +87,9 @@ type ToolRecord struct {
 	Output   string
 	Error    string
 	Duration time.Duration
+	// Meta 是工具回传的结构化元数据（如 shell 的 exit / timed_out / log_path）。
+	// 调度器靠它做机械判定，不去解析 Output 文本。
+	Meta map[string]string
 }
 
 // Result 是一次运行结果。
@@ -117,7 +120,9 @@ func New(opts Options) (*Agent, error) {
 		return nil, errors.New("agent: 缺少提示词加载器")
 	}
 	if opts.Registry == nil {
-		return nil, errors.New("agent: 缺少工具注册表")
+		// 允许「无工具」的智能体（例如验收归因：它只读我们给的事实，不能碰环境）。
+		// 用空注册表而不是报错，这样调用方不必为了「没有工具」专门造一个。
+		opts.Registry = tools.NewRegistry()
 	}
 	if opts.MaxSteps <= 0 {
 		opts.MaxSteps = 30
@@ -356,7 +361,11 @@ func (a *Agent) chat(ctx context.Context, msgs []llm.Message, withTools bool) (*
 //
 // 实测中模型会连续几十步重复同一个查询，白烧额度。这里给它三次机会，
 // 之后直接返回一条警告，逼它换做法或直接给结论。
+//
+// 注意：并行工具调用时多个 goroutine 会同时进来，必须加锁——
+// 之前漏了锁，导致并发读写 map 直接 panic。
 type repeatGuard struct {
+	mu     sync.Mutex
 	counts map[string]int
 }
 
@@ -367,6 +376,8 @@ func newRepeatGuard() *repeatGuard {
 // hit 记录一次调用，返回 true 表示应当拦截。
 func (g *repeatGuard) hit(name, args string) (bool, int) {
 	key := name + "\x00" + args
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.counts[key]++
 	return g.counts[key] > 3, g.counts[key]
 }
@@ -459,8 +470,14 @@ func (a *Agent) runTool(ctx context.Context, call llm.ToolCall, rec *ToolRecord,
 
 	tctx, cancel := context.WithTimeout(ctx, a.opts.ToolTimeout)
 	defer cancel()
+	// 给工具一个写结构化元数据的位置（例如 shell 的退出码）。
+	meta := tools.Meta{}
+	tctx = tools.WithMeta(tctx, meta)
 
 	output, err := tool.Run(tctx, args)
+	if len(meta) > 0 {
+		rec.Meta = map[string]string(meta)
+	}
 	if err != nil {
 		rec.Error = err.Error()
 		a.log.Info("工具返回错误", "tool", call.Name, "err", err)

@@ -48,7 +48,7 @@ func TestLiveSnapshotAndRollback(t *testing.T) {
 	// 无论成败都要清理，避免留下容器/镜像。
 	defer func() {
 		_ = cp.Down(context.Background(), topo)
-		cp.RemoveImages(context.Background(), []string{SnapshotTag(topo.Project, "s1")})
+		cp.RemoveImages(context.Background(), []string{SnapshotTag(topo.Project, "box", "s1")})
 	}()
 
 	if err := cp.Prepare(ctx, topo); err != nil {
@@ -89,7 +89,7 @@ func TestLiveSnapshotAndRollback(t *testing.T) {
 
 	// 1) 造出「干净状态」并打快照
 	write("CLEAN")
-	if err := cp.Snapshot(ctx, containerName, SnapshotTag(topo.Project, "s1")); err != nil {
+	if err := cp.Snapshot(ctx, containerName, SnapshotTag(topo.Project, "box", "s1")); err != nil {
 		t.Fatalf("快照失败: %v", err)
 	}
 
@@ -100,7 +100,7 @@ func TestLiveSnapshotAndRollback(t *testing.T) {
 	}
 
 	// 3) 回滚到快照
-	if err := cp.Rollback(ctx, topo, "box", SnapshotTag(topo.Project, "s1")); err != nil {
+	if err := cp.Rollback(ctx, topo, "box", SnapshotTag(topo.Project, "box", "s1")); err != nil {
 		t.Fatalf("回滚失败: %v", err)
 	}
 	// 重建容器需要一点时间才能接受 exec。
