@@ -75,6 +75,7 @@ func (t *ListTool) Run(ctx context.Context, raw json.RawMessage) (string, error)
 
 	var b strings.Builder
 	count := 0
+	var totalBytes int64
 	baseDepth := strings.Count(filepath.Clean(root), string(filepath.Separator))
 
 	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
@@ -106,14 +107,19 @@ func (t *ListTool) Run(ctx context.Context, raw json.RawMessage) (string, error)
 			fmt.Fprintf(&b, "%s%s/\n", strings.Repeat("  ", cur-1), name)
 			return nil
 		}
-		count++
-		if count > maxEntries {
-			return errTooMany
-		}
+		// 统计口径：无论是否超过展示上限，都要把大小累加进来，
+		// 这样结尾的「共 N 个文件 / 总计 X」才是整个子树（相当于 du）。
 		info, statErr := d.Info()
 		size := int64(-1)
 		if statErr == nil {
 			size = info.Size()
+			if size > 0 {
+				totalBytes += size
+			}
+		}
+		count++
+		if count > maxEntries {
+			return errTooMany
 		}
 		fmt.Fprintf(&b, "%s%s (%s)\n", strings.Repeat("  ", cur-1), name, humanSize(size))
 		return nil
@@ -129,6 +135,8 @@ func (t *ListTool) Run(ctx context.Context, raw json.RawMessage) (string, error)
 	if b.Len() == 0 {
 		return "（目录为空）", nil
 	}
+	// 结尾统计：一次调用同时给出「有多少文件、总共多大」，省掉单独跑 du/wc 的往返。
+	fmt.Fprintf(&b, "---\n共 %d 个文件，总计 %s\n", count, humanSize(totalBytes))
 	return truncateText(b.String(), 20000), nil
 }
 
@@ -227,30 +235,38 @@ func (t *ReadTool) Run(ctx context.Context, raw json.RawMessage) (string, error)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	line := 0
 	written := 0
-	total := 0
+	stoppedEarly := false
 	for sc.Scan() {
 		line++
-		total = line
+		// 超过本次展示上限后**继续扫描但不再追加**：这样结尾能报出准确的总行数
+		// （相当于 wc -l），而模型不必为了知道行数再单独读一遍文件。
+		if written >= maxLines || b.Len() > t.env.Limits.MaxReadBytes {
+			stoppedEarly = true
+			continue
+		}
 		if line < offset {
 			continue
 		}
-		if written >= maxLines {
-			break
-		}
 		fmt.Fprintf(&b, "%6d\t%s\n", line, sc.Text())
 		written++
-		if b.Len() > t.env.Limits.MaxReadBytes {
-			b.WriteString("...[达到本次读取字节上限，请用 offset 继续]\n")
-			break
-		}
 	}
 	if err := sc.Err(); err != nil {
 		return "", fmt.Errorf("读取失败: %w", err)
 	}
 	if b.Len() == 0 {
-		return fmt.Sprintf("（从第 %d 行开始没有内容；文件共 %d 行）", offset, total), nil
+		return fmt.Sprintf("（从第 %d 行开始没有内容；文件共 %d 行）", offset, line), nil
 	}
-	return b.String(), nil
+	tail := ""
+	if stoppedEarly {
+		tail = fmt.Sprintf("...[本次只展示前 %d 行", written)
+		if b.Len() > t.env.Limits.MaxReadBytes {
+			tail += "（并达到字节上限）"
+		}
+		tail += fmt.Sprintf("；文件共 %d 行，可用 offset 继续]\n", line)
+	} else {
+		tail = fmt.Sprintf("...[文件共 %d 行]\n", line)
+	}
+	return b.String() + tail, nil
 }
 
 func isBinaryFile(f *os.File) bool {
@@ -452,6 +468,7 @@ func NewFSRegistry(env *Env) *Registry {
 	r.Add(NewListTool(env))
 	r.Add(NewReadTool(env))
 	r.Add(NewGrepTool(env))
+	r.Add(NewFindTool(env))
 	return r
 }
 

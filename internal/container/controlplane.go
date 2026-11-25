@@ -271,31 +271,73 @@ func (c *ControlPlane) Snapshot(ctx context.Context, containerName, tag string) 
 	return nil
 }
 
+// ImageExists 判断本地是否已有某个镜像。
+func (c *ControlPlane) ImageExists(ctx context.Context, image string) bool {
+	if image == "" {
+		return false
+	}
+	_, err := run(ctx, c.bin(), "image", "inspect", "--format", "{{.Id}}", image)
+	return err == nil
+}
+
 // Rollback 把某个服务回滚到指定快照镜像。
 //
 // 做法是改 compose 里的 image 再 force-recreate 单个服务：这样 compose 的元数据不丢，
 // 也不会留下孤儿容器。物料是只读挂载，重建后依然可用。
+//
+// 这里有两道护栏，都是踩过坑之后加的：
+//   - 回滚前先确认快照镜像真的在本地。compose 的 force-recreate 会**先删旧容器再建新的**，
+//     如果镜像不存在，结果就是「容器没了」——之后所有探针都会报 No such container，
+//     整条链会以最没有信息量的方式失败。
+//   - 重建后再确认容器在跑；不在跑就用原镜像回滚这次回滚，保证调用方拿到的是一个
+//     「可用的环境」，而不是一个空洞。
 func (c *ControlPlane) Rollback(ctx context.Context, topo Topology, service, image string) error {
-	found := false
+	idx := -1
 	for i := range topo.Services {
 		if topo.Services[i].Name == service {
-			topo.Services[i].Image = image
-			found = true
+			idx = i
 			break
 		}
 	}
-	if !found {
+	if idx < 0 {
 		return fmt.Errorf("拓扑里没有服务 %s", service)
 	}
-	if _, err := c.writeCompose(topo); err != nil {
+	if !c.ImageExists(ctx, image) {
+		return fmt.Errorf("快照镜像 %s 不在本地，跳过回滚（容器保持原样）", image)
+	}
+
+	origImage := topo.Services[idx].Image
+	recreate := func(img string) error {
+		t := topo
+		t.Services = append([]Service(nil), topo.Services...)
+		t.Services[idx].Image = img
+		if _, err := c.writeCompose(t); err != nil {
+			return err
+		}
+		path := c.composePath(t)
+		if _, err := run(ctx, c.bin(), "compose", "-p", t.Project, "-f", path,
+			"up", "-d", "--no-deps", "--force-recreate", service); err != nil {
+			return fmt.Errorf("compose up 服务 %s（镜像 %s）失败: %w", service, img, err)
+		}
+		return nil
+	}
+
+	if err := recreate(image); err != nil {
+		// 回滚失败：尽力把容器恢复到原镜像，别留下「容器已被删掉」的死状态。
+		if rerr := recreate(origImage); rerr != nil {
+			return fmt.Errorf("%v；且用原镜像恢复也失败: %w", err, rerr)
+		}
 		return err
 	}
-	path := c.composePath(topo)
-	if _, err := run(ctx, c.bin(), "compose", "-p", topo.Project, "-f", path,
-		"up", "-d", "--no-deps", "--force-recreate", service); err != nil {
-		return fmt.Errorf("回滚服务 %s 失败: %w", service, err)
+
+	name := ContainerName(topo.Project, service)
+	if running, rerr := c.Running(ctx, name); rerr == nil && running {
+		return nil
 	}
-	return nil
+	if rerr := recreate(origImage); rerr != nil {
+		return fmt.Errorf("回滚后容器 %s 未运行，且用原镜像恢复失败: %w", name, rerr)
+	}
+	return fmt.Errorf("回滚后容器 %s 未运行，已用原镜像恢复", name)
 }
 
 // Down 停止并删除本次任务的全部容器与网络。

@@ -56,7 +56,8 @@
 - `download`：下载制品到暂存区，返回 `staging_path` 与实测 `sha256`
 - `unpack`：解包 tar/tar.gz/zip 到暂存区
 - `git_clone`：浅克隆仓库到暂存区
-- `fs_list` / `fs_read` / `fs_grep`：查看源码树、读文件、按正则检索
+- `fs_list` / `fs_read` / `fs_grep`：查看源码树（附带文件数与总大小）、读文件（附带总行数）、按正则检索
+- `fs_find`：按文件名通配定位文件（如 `go.mod`、`*.jar`、`Dockerfile*`）
 - `background_run` / `background_poll`：把慢操作丢到后台并行执行
 - `spawn_subagent`：把「读一个大仓库并总结构建方式」这类重活隔离到子上下文，只拿结论
 

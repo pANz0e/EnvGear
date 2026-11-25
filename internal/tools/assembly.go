@@ -138,6 +138,7 @@ func Assemble(profile Profile, opts Options) *Result {
 		reg.Add(NewListTool(env))
 		reg.Add(NewReadTool(env))
 		reg.Add(NewGrepTool(env))
+		reg.Add(NewFindTool(env))
 	}
 
 	if profile.Web {

@@ -12,8 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"envgear/internal/agent"
 	"envgear/internal/config"
 	"envgear/internal/contracts"
@@ -389,13 +387,8 @@ func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 	if err := writeJSON(filepath.Join(dir, "input.json"), st.Task); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(dir, "plan.json"), res.Plan); err != nil {
+	if err := writePlanFiles(dir, res.Plan); err != nil {
 		return err
-	}
-	if raw, err := yaml.Marshal(res.Plan); err == nil {
-		if err := writeText(filepath.Join(dir, "plan.yaml"), string(raw)); err != nil {
-			return err
-		}
 	}
 	if res.RunResult != nil {
 		if err := writeJSON(filepath.Join(plannerDir, "transcript.json"), res.RunResult.Messages); err != nil {

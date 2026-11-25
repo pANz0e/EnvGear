@@ -107,18 +107,51 @@ func (t *ShellTool) Slow() bool { return true }
 func (t *ShellTool) Description() string {
 	return fmt.Sprintf("在容器 %s 内执行一条 shell 命令（sh -lc），返回退出码与头尾摘要。"+
 		"**完整输出会落盘**，摘要不够时用 read_log / grep_log 读全文。"+
-		"命令之间不共享环境变量：需要的话用绝对路径或显式 source。", t.container)
+		"命令之间不共享环境变量：需要的话用绝对路径或显式 source。"+
+		"必须用 kind 标明这条命令是在**改变环境**（build）还是在**只看一眼**（probe）："+
+		"只有 build 命令会被写进最终的镜像构建配方。", t.container)
 }
 
 func (t *ShellTool) Schema() string {
 	return `{"type":"object","properties":{` +
 		`"command":{"type":"string","description":"要在容器内执行的命令"},` +
+		`"kind":{"type":"string","enum":["build","probe"],` +
+		`"description":"build=会改变环境（装包、写文件、编译、改配置）；probe=只观测（ls/cat/grep/ps/curl 探活等）"},` +
 		`"purpose":{"type":"string","description":"这条命令想达到什么，一句话（便于日志排查）"}},` +
-		`"required":["command"]}`
+		`"required":["command","kind"]}`
+}
+
+// CommandKind 是一条命令的意图分类。
+//
+// 为什么让执行者自己标：一条命令到底是「搭环境」还是「看一眼」，只有执行者知道。
+// 代码只能从字面猜（`echo hi` 是探测、`echo x > f` 是构建；`curl -o /dev/null` 是探测、
+// `curl -o f` 是构建），猜错的代价是导出镜像里混进一堆无法复现的诊断命令。
+type CommandKind string
+
+const (
+	// KindBuild 会改变容器环境，必须进入镜像构建配方。
+	KindBuild CommandKind = "build"
+	// KindProbe 只观测环境，不进入构建配方。
+	KindProbe CommandKind = "probe"
+)
+
+// ParseCommandKind 校验并规范化 kind 参数。
+func ParseCommandKind(s string) (CommandKind, error) {
+	switch CommandKind(strings.ToLower(strings.TrimSpace(s))) {
+	case KindBuild:
+		return KindBuild, nil
+	case KindProbe:
+		return KindProbe, nil
+	case "":
+		return "", fmt.Errorf("kind 是必需参数：请标明这条命令是 build（改变环境）还是 probe（只观测）")
+	default:
+		return "", fmt.Errorf("kind 取值非法: %q（只能是 build 或 probe）", s)
+	}
 }
 
 type shellArgs struct {
 	Command string `json:"command"`
+	Kind    string `json:"kind"`
 	Purpose string `json:"purpose"`
 }
 
@@ -131,6 +164,12 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	if cmd == "" {
 		return "", fmt.Errorf("command 不能为空")
 	}
+	kind, err := ParseCommandKind(a.Kind)
+	if err != nil {
+		return "", err
+	}
+	// 立刻写进结构化元数据：配方与导出都靠它，不再靠猜测。
+	tools.SetMeta(ctx, "kind", string(kind))
 
 	t.mu.Lock()
 	if t.maxCmds > 0 && t.curCmds >= t.maxCmds {
@@ -157,7 +196,7 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[shell] container=%s exit=%d duration=%s\n", t.container, res.ExitCode, res.Duration.Round(time.Millisecond))
+	fmt.Fprintf(&b, "[shell] container=%s kind=%s exit=%d duration=%s\n", t.container, kind, res.ExitCode, res.Duration.Round(time.Millisecond))
 	// 结构化元数据：调度器靠它判断「这条命令算不算成功」，不解析文本。
 	tools.SetMeta(ctx, "exit", strconv.Itoa(res.ExitCode))
 	if res.TimedOut {

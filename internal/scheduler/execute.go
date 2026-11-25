@@ -465,12 +465,9 @@ func (e *ExecutePhase) rollbackBeforeRetry(ctx context.Context, st *RunState,
 		return ""
 	}
 
-	st.Log.Info("重试前回滚容器", "target", target, "snapshot", tag)
-	if err := st.Control.Rollback(ctx, *st.Topology, target, tag); err != nil {
-		st.Log.Warn("回滚失败，将在当前环境上继续重试", "target", target, "err", err)
+	if !e.rollbackTo(ctx, st, target, tag) {
 		return ""
 	}
-	e.waitRunning(ctx, st, target)
 
 	// 作废未通过 stage 的配方记录。
 	keep := map[string]bool{}
@@ -483,6 +480,43 @@ func (e *ExecutePhase) rollbackBeforeRetry(ctx context.Context, st *RunState,
 		st.Log.Info("回滚后作废配方记录", "target", target, "dropped", dropped)
 	}
 	return tag
+}
+
+// rollbackTo 把容器回滚到指定快照，并保证回滚之后容器是「在跑」的。
+//
+// 这是回滚的**唯一入口**：手动重试与局部重规划都走它，避免两处各写一套
+// 「回滚 + 等待 + 兜底」然后逐渐分叉。
+//
+// 关键兜底：回滚失败（快照镜像不在、容器没起来）时用**基础拓扑**把容器重建回来。
+// 否则后续所有探针都会报 No such container，整条链以最没有信息量的方式挂掉
+// ——medusa 那轮就是这么死的。
+func (e *ExecutePhase) rollbackTo(ctx context.Context, st *RunState, target, tag string) bool {
+	if st.Control == nil || st.Topology == nil || target == exec.ControlTarget {
+		return false
+	}
+
+	st.Log.Info("回滚容器到快照", "target", target, "snapshot", tag)
+	if err := st.Control.Rollback(ctx, *st.Topology, target, tag); err == nil {
+		if e.waitRunning(ctx, st, target) {
+			return true
+		}
+		st.Log.Warn("回滚后容器未在预期时间内运行", "target", target)
+	} else {
+		st.Log.Warn("回滚失败", "target", target, "err", err)
+	}
+
+	// 兜底：容器还在就继续用（不额外破坏现场）；不在就用基础拓扑重建。
+	running, rerr := st.Control.Running(ctx, st.ResolveTarget(target))
+	if rerr == nil && running {
+		st.Log.Warn("容器仍在运行，在当前环境上继续", "target", target)
+		return false
+	}
+	st.Log.Warn("容器已不在，用基础拓扑重建（会丢失容器内累积的改动）", "target", target)
+	if perr := st.Control.Prepare(ctx, *st.Topology); perr != nil {
+		st.Log.Error("重建容器失败，后续探针会失败", "target", target, "err", perr)
+		return false
+	}
+	return e.waitRunning(ctx, st, target)
 }
 
 // failStage 记录失败并阻塞下游。

@@ -45,7 +45,11 @@ type imagePlan struct {
 	CmdWorkdir string
 	// LaunchStage 是被翻译成 CMD 的那个 stage，用来推导容器启动顺序。
 	LaunchStage string
-	HealthLine  string // 已格式化的 HEALTHCHECK
+
+	// BuildKept / ProbeSkipped 是翻译期的统计，写进日志便于判断配方质量。
+	BuildKept    int
+	ProbeSkipped int
+	HealthLine   string // 已格式化的 HEALTHCHECK
 
 	// DerivedDirs 是「从运行中的容器捕获进来的派生目录」（见 detectDerivedDirs）。
 	DerivedDirs []string
@@ -145,6 +149,7 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 		res.Plans = append(res.Plans, plan)
 		st.Log.Info("已生成 Dockerfile",
 			"container", c.Name, "run", len(plan.RunLines),
+			"build_kept", plan.BuildKept, "probe_skipped", plan.ProbeSkipped,
 			"env", len(plan.EnvLines), "copy", len(plan.CopyLines),
 			"cmd", orDash(plan.CmdLine))
 	}
@@ -301,11 +306,26 @@ func planImage(c contracts.Container, mounts []contracts.Mount, entries []Recipe
 			continue
 		}
 
-		// ⑦ 纯观测命令不进镜像：构建期没有意义，且经常依赖运行时才存在的文件。
-		if isDiagnosticOnly(e.Command) {
+		// ⑦ 按「命令意图」决定去留。
+		//
+		// 优先用 worker 自己标的 kind —— 执行者才知道一条命令是在搭环境还是只看一眼。
+		// 只有老配方（没有 kind）才退回字面启发式；那种情况只能保守收敛。
+		switch strings.ToLower(strings.TrimSpace(e.Kind)) {
+		case "probe":
 			plan.Notes = append(plan.Notes,
-				fmt.Sprintf("丢弃纯观测命令：`%s`", oneLine(e.Command, 120)))
+				fmt.Sprintf("丢弃 probe 命令（worker 标注为只观测）：`%s`", oneLine(e.Command, 120)))
+			plan.ProbeSkipped++
 			continue
+		case "build":
+			plan.BuildKept++
+		default:
+			// 没有标注 → 启发式兜底。
+			if isDiagnosticOnly(e.Command) {
+				plan.Notes = append(plan.Notes,
+					fmt.Sprintf("丢弃纯观测命令（未标注 kind，按字面判定）：`%s`", oneLine(e.Command, 120)))
+				plan.ProbeSkipped++
+				continue
+			}
 		}
 
 		// ⑧ 后台长任务改写成前台：docker RUN 天生同步，去掉 `&` 才能真的等它做完。

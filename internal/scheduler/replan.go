@@ -11,7 +11,6 @@ import (
 
 	"envgear/internal/agent"
 	"envgear/internal/contracts"
-	"envgear/internal/exec"
 	"envgear/internal/llmlog"
 	"envgear/internal/planner"
 	"envgear/internal/prompts"
@@ -84,15 +83,10 @@ func (e *ExecutePhase) applyReplan(ctx context.Context, st *RunState, graph *con
 	}
 
 	// 回滚到最近一次成功快照，让新子图从干净状态开始。
+	// 走与重试同一个 rollbackTo：它负责「回滚失败就把容器重建回来」。
 	target := req.node.Stage.Container
-	if tag := graph.LatestSnapshotIn(target); tag != "" && st.Control != nil && st.Topology != nil &&
-		target != exec.ControlTarget {
-		st.Log.Info("重规划后回滚容器", "target", target, "snapshot", tag)
-		if err := st.Control.Rollback(ctx, *st.Topology, target, tag); err != nil {
-			st.Log.Warn("回滚失败，将在当前状态上继续", "err", err)
-		} else {
-			_ = e.waitRunning(ctx, st, target)
-		}
+	if tag := graph.LatestSnapshotIn(target); tag != "" {
+		e.rollbackTo(ctx, st, target, tag)
 	}
 
 	// 换掉 stage 定义，并把「仍然存在的已通过节点」的状态搬过来。
@@ -107,6 +101,12 @@ func (e *ExecutePhase) applyReplan(ctx context.Context, st *RunState, graph *con
 	st.Plan.Guide.Stages = candidate.Guide.Stages
 	st.Log.Info("stage 图已重建", "carried_over", kept,
 		"order", strings.Join(graph.Order(), " → "))
+
+	// 把改过的计划写回磁盘（备份旧版 + revision 自增）。
+	// 不写的话磁盘上的 plan 会停在重规划之前，离线入口读到的就是过期计划。
+	if err := persistPlanAfterReplan(st); err != nil {
+		st.Log.Warn("更新落盘计划失败（不影响本次运行）", "err", err)
+	}
 
 	// 配方同步作废：被替换/删除的 stage 的指令不再有效。
 	keep := map[string]bool{}
@@ -164,6 +164,12 @@ func (e *ExecutePhase) requestReplan(ctx context.Context, st *RunState, graph *c
 		passed.WriteString("（无）\n")
 	}
 
+	// 重规划 agent 是**冷启动**的：它没读过项目、没看过上一版的思考过程。
+	// 所以除了失败事实，还必须把「上一版为什么这么定」和「已经建立起了什么」喂给它，
+	// 否则它只能靠猜，等于把已经想明白的事再错一遍。
+	rationale := buildPlanRationale(st.Plan)
+	established := buildEstablishedContext(graph)
+
 	// 范围内的现有定义，供 planner 决定「保留/改/删」。
 	var scopeDefs strings.Builder
 	scopeSet := map[string]bool{}
@@ -189,7 +195,10 @@ func (e *ExecutePhase) requestReplan(ctx context.Context, st *RunState, graph *c
 	vars := map[string]string{
 		"TaskSummary":  taskSummary,
 		"TaskKind":     g.Task.Kind,
+		"TaskDetail":   buildTaskDetail(g),
 		"Containers":   containers.String(),
+		"Rationale":    rationale,
+		"Established":  established,
 		"PassedStages": passed.String(),
 		"FailedStage":  req.node.Stage.ID,
 		"Scope":        strings.Join(scope, ", "),
@@ -217,22 +226,48 @@ func (e *ExecutePhase) requestReplan(ctx context.Context, st *RunState, graph *c
 		return nil, "", fmt.Errorf("创建重规划智能体失败: %w", err)
 	}
 
-	res, err := ag.Run(ctx, agent.Input{
-		PromptName: prompts.PlannerReplan,
-		PromptVars: vars,
-		User:       "请只输出局部重规划的 JSON。",
-	})
-	if err != nil {
-		return nil, "", fmt.Errorf("重规划调用失败: %w", err)
-	}
+	// 两次机会：第一次正常请求，解析失败就带上错误重问一次。
+	// 重规划是「修复失败」的最后手段，绝不能因为一次输出格式问题就整条链失败
+	// （medusa 那轮就是被一个非法 JSON 直接干掉的）。
+	var (
+		raw  string
+		resp replanResponse
+	)
+	parseErr := error(nil)
+	for attempt := 1; attempt <= 2; attempt++ {
+		v := make(map[string]string, len(vars)+1)
+		for k, val := range vars {
+			v[k] = val
+		}
+		userMsg := "请只输出局部重规划的 JSON。"
+		if parseErr != nil {
+			v["ParseError"] = parseErr.Error()
+			userMsg = "上一次输出无法解析。请**只**输出一个 JSON 对象，不要解释、不要代码块围栏。"
+		}
 
-	raw, err := planner.ExtractJSON(res.Answer)
-	if err != nil {
-		return nil, "", fmt.Errorf("重规划输出无法解析: %w", err)
-	}
-	var resp replanResponse
-	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
-		return nil, "", fmt.Errorf("重规划 JSON 解析失败: %w", err)
+		res, runErr := ag.Run(ctx, agent.Input{
+			PromptName: prompts.PlannerReplan,
+			PromptVars: v,
+			User:       userMsg,
+		})
+		if runErr != nil {
+			return nil, "", fmt.Errorf("重规划调用失败: %w", runErr)
+		}
+
+		raw, parseErr = planner.ExtractJSON(res.Answer)
+		if parseErr == nil {
+			if err := json.Unmarshal([]byte(raw), &resp); err == nil {
+				break
+			} else {
+				parseErr = fmt.Errorf("JSON 解析失败: %w", err)
+			}
+		}
+		if attempt == 2 {
+			dir := filepath.Join(st.OutDir, "replans")
+			_ = writeText(filepath.Join(dir, fmt.Sprintf("replan-%02d.bad.txt", st.Replans)), res.Answer)
+			return nil, "", fmt.Errorf("重规划输出无法解析（已重试一次）: %w", parseErr)
+		}
+		st.Log.Warn("重规划输出无法解析，要求重新输出", "attempt", attempt, "err", parseErr)
 	}
 
 	// 落盘，便于事后复盘。
@@ -254,6 +289,111 @@ func (e *ExecutePhase) requestReplan(ctx context.Context, st *RunState, graph *c
 		return nil, "", err
 	}
 	return resp.Stages, strings.TrimSpace(resp.Reason), nil
+}
+
+// buildTaskDetail 把「任务本身是什么」渲染给重规划 agent。
+//
+// 它没有工具、没读过项目，所以任务里那些关键前提（CVE 的脆弱版本与触发条件、
+// 项目的启动方式）必须原样给它，不能指望它去查。
+func buildTaskDetail(g *contracts.Guide) string {
+	var b strings.Builder
+	if t := g.Task.CVE; t != nil {
+		fmt.Fprintf(&b, "- 漏洞：%s（%s %s）\n", t.ID, t.Component, t.VulnerableVersion)
+		if t.PatchVersion != "" {
+			fmt.Fprintf(&b, "- 修复版本（用于差分判定）：%s\n", t.PatchVersion)
+		}
+		fmt.Fprintf(&b, "- 触发前提：%s\n", t.TriggerPrecondition)
+		if t.POCSource != "" {
+			fmt.Fprintf(&b, "- PoC 来源：%s\n", t.POCSource)
+		}
+	}
+	if p := g.Task.Project; p != nil {
+		fmt.Fprintf(&b, "- 项目：%s（%s / %s）\n", p.Name, p.Language, p.BuildSystem)
+		fmt.Fprintf(&b, "- 启动方式：%s\n", p.RunHint)
+		if p.HealthTarget != "" {
+			fmt.Fprintf(&b, "- 健康目标：%s\n", p.HealthTarget)
+		}
+	}
+	fmt.Fprintf(&b, "- 验收：kind=%s，在容器 %s 执行 `%s`，期望 %s\n",
+		g.Acceptance.Kind, g.Acceptance.RunIn, oneLine(g.Acceptance.Cmd, 200),
+		expectText(g.Acceptance.Expect))
+	return b.String()
+}
+
+// buildPlanRationale 渲染「上一版计划是怎么想的」。
+//
+// 内容全部来自计划自身（design_notes / assumptions / open_questions / recon），
+// 不掺任何推测——重规划要的是事实与意图，不是又一份猜测。
+func buildPlanRationale(p *contracts.Plan) string {
+	if p == nil {
+		return "（没有可用的上一版说明）\n"
+	}
+	var b strings.Builder
+
+	if len(p.DesignNotes) > 0 {
+		b.WriteString("### 每个 stage 当初为什么这么切\n\n")
+		for _, d := range p.DesignNotes {
+			fmt.Fprintf(&b, "- `%s`：%s\n", d.Stage, d.Why)
+		}
+		b.WriteString("\n")
+	}
+	if len(p.Assumptions) > 0 {
+		b.WriteString("### 上一版做过的假设（可能正是错的根源）\n\n")
+		for _, a := range p.Assumptions {
+			fmt.Fprintf(&b, "- 假设：%s\n  - 依据：%s\n  - 如果错了：%s\n",
+				a.What, a.Why, a.IfWrong)
+		}
+		b.WriteString("\n")
+	}
+	if len(p.OpenQuestions) > 0 {
+		b.WriteString("### 上一版遗留的疑问\n\n")
+		for _, q := range p.OpenQuestions {
+			fmt.Fprintf(&b, "- %s\n", q)
+		}
+		b.WriteString("\n")
+	}
+	if p.DecisionReason != "" {
+		fmt.Fprintf(&b, "### 上一版的整体判断\n\n%s\n", p.DecisionReason)
+	}
+	if b.Len() == 0 {
+		return "（上一版没有留下设计说明；请只依据失败事实与已建立的状态判断）\n"
+	}
+	return b.String()
+}
+
+// buildEstablishedContext 渲染「已通过的里程碑到底建立了什么」。
+//
+// 要有 goal + 关键探针，而不是只有 id —— 重规划需要知道哪些能力已经就位、
+// 哪些路径/版本已经被验证过，才能避免设计出与现状冲突的新 stage。
+func buildEstablishedContext(graph *contracts.StageGraph) string {
+	if graph == nil {
+		return "（没有可用的图状态）\n"
+	}
+	var b strings.Builder
+	for _, n := range graph.Nodes() {
+		if !n.State.Satisfied() {
+			continue
+		}
+		fmt.Fprintf(&b, "### `%s`（容器 %s，%s）\n", n.Stage.ID, n.Stage.Container, n.State)
+		fmt.Fprintf(&b, "- 目标：%s\n", n.Stage.Goal)
+		if n.Stage.Hint != "" {
+			fmt.Fprintf(&b, "- 当时的方向：%s\n", oneLine(n.Stage.Hint, 200))
+		}
+		if len(n.Stage.Check) > 0 {
+			b.WriteString("- 已通过的探针（这些条件当前成立）：\n")
+			for _, c := range n.Stage.Check {
+				fmt.Fprintf(&b, "  - `%s` → %s\n", oneLine(c.Cmd, 140), expectText(c.Expect))
+			}
+		}
+		if n.Snapshot != "" {
+			fmt.Fprintf(&b, "- 回滚点：`%s`\n", n.Snapshot)
+		}
+		b.WriteString("\n")
+	}
+	if b.Len() == 0 {
+		return "（还没有已通过的里程碑）\n"
+	}
+	return b.String()
 }
 
 // checkReplanScope 检查重规划是否守规矩。

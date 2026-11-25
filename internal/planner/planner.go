@@ -231,12 +231,17 @@ func parseAndCheck(answer string) (*contracts.Plan, contracts.Report, error) {
 func ExtractJSON(s string) (string, error) { return extractJSON(s) }
 
 // extractJSON 从模型输出里抠出 JSON 对象。
+//
+// 做法是**按括号配平扫描**，而不是「第一个 { 到最后一个 }」。
+// 后者在模型输出里出现多段花括号（比如先给个例子、再给正式答案，或在 JSON
+// 后面又补了一段说明）时会切出一段既不是开头也不是结尾的非法文本，
+// 报出的错误还极其含糊（invalid character …）。medusa 那轮就是这样把任务干掉的。
 func extractJSON(s string) (string, error) {
 	t := strings.TrimSpace(s)
 	if t == "" {
 		return "", fmt.Errorf("模型输出为空")
 	}
-	// 去掉 Markdown 代码块围栏。
+	// 去掉 Markdown 代码块围栏（可能有多段围栏，逐段试）。
 	if strings.HasPrefix(t, "```") {
 		if idx := strings.Index(t, "\n"); idx >= 0 {
 			t = t[idx+1:]
@@ -249,23 +254,68 @@ func extractJSON(s string) (string, error) {
 	if strings.HasPrefix(t, "{") && json.Valid([]byte(t)) {
 		return t, nil
 	}
-	start := strings.Index(t, "{")
-	end := strings.LastIndex(t, "}")
-	if start < 0 || end <= start {
-		return "", fmt.Errorf("输出里找不到 JSON 对象（可能被截断或格式不对）")
-	}
-	candidate := t[start : end+1]
-	if json.Valid([]byte(candidate)) {
-		return candidate, nil
-	}
-	if !json.Valid([]byte(t)) {
-		// 报一个尽量可读的原因。
-		var probe map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(candidate), &probe); err != nil {
-			return "", fmt.Errorf("JSON 不合法: %w", err)
+
+	// 从每个 '{' 起做配平扫描，返回第一个合法的 JSON 对象。
+	for i := 0; i < len(t); i++ {
+		if t[i] != '{' {
+			continue
+		}
+		end := matchingBrace(t, i)
+		if end < 0 {
+			continue
+		}
+		candidate := t[i : end+1]
+		if json.Valid([]byte(candidate)) {
+			return candidate, nil
 		}
 	}
-	return candidate, nil
+
+	// 一个都不合法：给出可读的诊断（尽量指出第一处语法错误）。
+	if start := strings.Index(t, "{"); start >= 0 {
+		if end := matchingBrace(t, start); end > start {
+			var probe map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(t[start:end+1]), &probe); err != nil {
+				return "", fmt.Errorf("JSON 不合法: %w", err)
+			}
+		}
+	}
+	return "", fmt.Errorf("输出里找不到合法的 JSON 对象（可能被截断、或多段花括号混在一起）")
+}
+
+// matchingBrace 从 start 处的 '{' 开始做括号配平扫描，返回配对的 '}' 下标。
+//
+// 会跳过字符串字面量与转义，避免把字符串里的括号算进层级。
+func matchingBrace(s string, start int) int {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inStr:
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+		case ch == '"':
+			inStr = true
+		case ch == '{':
+			depth++
+		case ch == '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // applyReconStats 用系统观测值覆盖模型自报的侦察统计。

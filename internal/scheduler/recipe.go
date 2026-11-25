@@ -19,11 +19,14 @@ import (
 //   - 执行成功（失败的试错不写进产物）
 //   - 所属 stage 最终通过了（否则产物里会混进被回滚掉的步骤）
 type RecipeEntry struct {
-	Seq        int      `json:"seq"`
-	Container  string   `json:"container"`
-	Stage      string   `json:"stage"`
-	Attempt    int      `json:"attempt"`
-	Phase      string   `json:"phase"` // build | runtime | verify
+	Seq       int    `json:"seq"`
+	Container string `json:"container"`
+	Stage     string `json:"stage"`
+	Attempt   int    `json:"attempt"`
+	Phase     string `json:"phase"` // build | runtime | verify
+	// Kind 是 worker 自己标注的意图：build（改变环境）或 probe（只观测）。
+	// 老配方没有这个字段，导出时退回启发式判断。
+	Kind       string   `json:"kind,omitempty"`
 	Command    string   `json:"command"`
 	Purpose    string   `json:"purpose,omitempty"`
 	UsesMounts []string `json:"uses_mounts,omitempty"` // 命令里引用了哪些容器内挂载路径
@@ -60,6 +63,7 @@ func (r *Recipe) Add(container string, stage *contracts.Stage, attempt int,
 		}
 		var args struct {
 			Command string `json:"command"`
+			Kind    string `json:"kind"`
 			Purpose string `json:"purpose"`
 		}
 		if err := json.Unmarshal([]byte(rec.Args), &args); err != nil {
@@ -86,12 +90,23 @@ func (r *Recipe) Add(container string, stage *contracts.Stage, attempt int,
 			Stage:      stage.ID,
 			Attempt:    attempt,
 			Phase:      stage.Phase,
+			Kind:       commandKind(rec, args.Kind),
 			Command:    cmd,
 			Purpose:    strings.TrimSpace(args.Purpose),
 			UsesMounts: matchMounts(cmd, mounts),
 			Ts:         time.Now().Format(time.RFC3339),
 		})
 	}
+}
+
+// commandKind 取命令意图：优先用工具写入的结构化元数据，其次用参数里的 kind。
+//
+// 取不到就返回空串——那表示记录来自旧版本，导出时回退到启发式判断。
+func commandKind(rec agent.ToolRecord, fromArgs string) string {
+	if k := strings.TrimSpace(rec.Meta["kind"]); k != "" {
+		return k
+	}
+	return strings.ToLower(strings.TrimSpace(fromArgs))
 }
 
 // commandSucceeded 判断一条命令是否算「执行成功」。
