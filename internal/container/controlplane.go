@@ -13,20 +13,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
-
-// Mount 是一个物料挂载。
-type Mount struct {
-	Source   string // 宿主机路径
-	Target   string // 容器内路径
-	ReadOnly bool
-}
 
 // PublishedPort 是端口映射；HostPort 为 0 表示由 docker 随机分配。
 type PublishedPort struct {
@@ -43,7 +38,6 @@ type Service struct {
 	Env     map[string]string
 	CPUs    float64
 	Memory  string // 形如 "2Gi" / "512Mi" / "1g"
-	Mounts  []Mount
 	Ports   []PublishedPort
 	// DependsOn 是启动顺序依赖（compose 的 depends_on），只保证「先启动」，
 	// 不保证「已就绪」——就绪仍由 ready_probe 判定。
@@ -168,13 +162,7 @@ func buildCompose(topo Topology) *composeFile {
 			// 空壳常驻：容器生命周期与命令生命周期解耦，worker 后续用 exec 在里面干活。
 			svc.Command = []string{"sleep", "infinity"}
 		}
-		for _, m := range s.Mounts {
-			mode := ""
-			if m.ReadOnly {
-				mode = ":ro"
-			}
-			svc.Volumes = append(svc.Volumes, fmt.Sprintf("%s:%s%s", m.Source, m.Target, mode))
-		}
+
 		for _, p := range s.Ports {
 			if p.ContainerPort <= 0 {
 				continue
@@ -261,6 +249,160 @@ func (c *ControlPlane) Up(ctx context.Context, topo Topology, services ...string
 		return fmt.Errorf("docker compose up 失败: %w", err)
 	}
 	return nil
+}
+
+// Capacity 是宿主（Docker VM）给容器用的资源总量。
+type Capacity struct {
+	CPUs     float64
+	MemBytes int64
+}
+
+// String 便于日志。
+func (c Capacity) String() string {
+	return fmt.Sprintf("%.1f CPU / %s", c.CPUs, HumanBytes(c.MemBytes))
+}
+
+// Budget 返回按比例折算后的预算。
+func (c Capacity) Budget(ratio float64) Capacity {
+	if ratio <= 0 || ratio > 1 {
+		ratio = 0.4
+	}
+	return Capacity{CPUs: c.CPUs * ratio, MemBytes: int64(float64(c.MemBytes) * ratio)}
+}
+
+// HumanBytes 把字节数写成易读形式。
+func HumanBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2fGiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.0fMiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.0fKiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
+// Capacity 读取宿主可用资源（docker info 反映的正是容器能用的量）。
+func (c *ControlPlane) Capacity(ctx context.Context) (Capacity, error) {
+	out, err := run(ctx, c.bin(), "info", "--format", "{{.NCPU}}|{{.MemTotal}}")
+	if err != nil {
+		return Capacity{}, fmt.Errorf("读取 docker 资源信息失败: %w", err)
+	}
+	parts := strings.Split(strings.TrimSpace(out), "|")
+	if len(parts) != 2 {
+		return Capacity{}, fmt.Errorf("docker info 输出不符合预期: %q", out)
+	}
+	cpus, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	if err != nil {
+		return Capacity{}, fmt.Errorf("解析 CPU 数失败: %w", err)
+	}
+	mem, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil {
+		return Capacity{}, fmt.Errorf("解析内存失败: %w", err)
+	}
+	return Capacity{CPUs: cpus, MemBytes: mem}, nil
+}
+
+// ParseMemory 把 "2Gi" / "512Mi" / "1g" 之类的写法解析成字节数。
+func ParseMemory(v string) (int64, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, fmt.Errorf("内存为空")
+	}
+	m := memRe.FindStringSubmatch(v)
+	if m == nil {
+		return 0, fmt.Errorf("无法解析内存写法: %q", v)
+	}
+	num, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, fmt.Errorf("无法解析内存数值: %q", v)
+	}
+	unit := strings.ToLower(m[2])
+	mult := float64(1)
+	switch unit {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "ki":
+		mult = 1 << 10
+	case "m", "mb", "mi":
+		mult = 1 << 20
+	case "g", "gb", "gi":
+		mult = 1 << 30
+	default:
+		return 0, fmt.Errorf("未知内存单位: %q", unit)
+	}
+	return int64(num * mult), nil
+}
+
+// FormatMemory 把字节数写成 compose 认的写法（如 2g / 512m）。
+func FormatMemory(n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	if n >= 1<<30 {
+		return fmt.Sprintf("%.1fg", float64(n)/(1<<30))
+	}
+	return fmt.Sprintf("%dm", n/(1<<20))
+}
+
+// EnvValue 读取容器内某个环境变量的值（未设置时返回空串）。
+//
+// 用途：把「命令里写的是 $PGDATA 这种变量」解析成真实路径。
+// 数据目录必须按真实路径捕获，否则导出的镜像里数据库是空的。
+func (c *ControlPlane) EnvValue(ctx context.Context, containerName, name string) string {
+	out, err := run(ctx, c.bin(), "exec", containerName, "sh", "-lc",
+		"printf '%s' \"${"+name+":-}\"")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// CopyTo 把宿主机上的一个文件或目录复制进容器。
+//
+// 语义与「挂载」保持近似：目录是把**内容**复制到目标路径（相当于 cp -a src/. dst/），
+// 而不是把源目录整体塞进目标下面（那是 cp -a src dst/ 的效果）。
+// 实现上绕了一圈：先 cp 到容器内临时目录，再 cp -a 到目标——因为 docker cp 对
+// 「源目录 + 末尾点」的处理在各平台客户端上不一致，这样最稳。
+func (c *ControlPlane) CopyTo(ctx context.Context, containerName, hostPath, target string) error {
+	if strings.TrimSpace(hostPath) == "" || strings.TrimSpace(target) == "" {
+		return fmt.Errorf("物料复制参数不完整（hostPath=%q target=%q）", hostPath, target)
+	}
+	info, err := os.Stat(hostPath)
+	if err != nil {
+		return fmt.Errorf("物料路径不可读: %w", err)
+	}
+
+	if !info.IsDir() {
+		// 文件：先把父目录建好，再直接复制到目标路径。
+		parent := path.Dir(target)
+		if _, err := run(ctx, c.bin(), "exec", containerName, "sh", "-lc",
+			"mkdir -p "+shellQuote(parent)); err != nil {
+			return fmt.Errorf("在容器 %s 创建目录 %s 失败: %w", containerName, parent, err)
+		}
+		if _, err := run(ctx, c.bin(), "cp", hostPath, containerName+":"+target); err != nil {
+			return fmt.Errorf("复制物料到容器 %s:%s 失败: %w", containerName, target, err)
+		}
+		return nil
+	}
+
+	tmp := fmt.Sprintf("/tmp/envgear-cp-%d", time.Now().UnixNano())
+	if _, err := run(ctx, c.bin(), "cp", hostPath, containerName+":"+tmp); err != nil {
+		return fmt.Errorf("把物料暂存到容器 %s:%s 失败: %w", containerName, tmp, err)
+	}
+	script := fmt.Sprintf("mkdir -p %s && cp -a %s/. %s/ && rm -rf %s",
+		shellQuote(target), shellQuote(tmp), shellQuote(target), shellQuote(tmp))
+	if _, err := run(ctx, c.bin(), "exec", containerName, "sh", "-lc", script); err != nil {
+		return fmt.Errorf("把物料铺开到容器 %s:%s 失败: %w", containerName, target, err)
+	}
+	return nil
+}
+
+// shellQuote 用单引号包裹一段路径，供容器内 sh 使用。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // Snapshot 把一个容器提交成镜像，用于 stage 级回滚点。

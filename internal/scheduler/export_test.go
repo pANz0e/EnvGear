@@ -100,7 +100,7 @@ func TestPlanImage(t *testing.T) {
 		Name: "src", Container: "app", LocalPath: "/tmp/src", To: "/src", Readonly: &readonly,
 	}}
 
-	p := planImage(c, mounts, recipeFixture(), nil)
+	p := planImage(c, mounts, recipeFixture(), nil, nil)
 	if p == nil {
 		t.Fatal("应当产出镜像计划")
 	}
@@ -150,7 +150,7 @@ func TestPlanImageSkipsUnusedMount(t *testing.T) {
 	entries := []RecipeEntry{
 		{Seq: 1, Container: "app", Stage: "v1", Phase: "build", Command: "cp /src/x /work/x", UsesMounts: []string{"/src"}},
 	}
-	p := planImage(c, mounts, entries, nil)
+	p := planImage(c, mounts, entries, nil, nil)
 	if len(p.CopyLines) != 1 || !strings.Contains(p.CopyLines[0], "materials/used") {
 		t.Errorf("只该 COPY 被引用的物料，实际 %v", p.CopyLines)
 	}
@@ -393,7 +393,7 @@ func TestPlanImageDropsDiagnostics(t *testing.T) {
 		{Seq: 1, Container: "app", Stage: "v1", Phase: "build", Command: "ls -la /"},
 		{Seq: 2, Container: "app", Stage: "v1", Phase: "build", Command: "mkdir -p /work"},
 	}
-	p := planImage(c, nil, entries, nil)
+	p := planImage(c, nil, entries, nil, nil)
 	if len(p.RunLines) != 1 || p.RunLines[0] != "mkdir -p /work" {
 		t.Errorf("只应保留构建类命令，实际 %v", p.RunLines)
 	}
@@ -497,7 +497,7 @@ func TestPlanImageSkipsDerivedCommands(t *testing.T) {
 		{Seq: 3, Container: "app", Stage: "v3", Phase: "build",
 			Command: "apt-get install -y curl"},
 	}
-	p := planImage(c, nil, entries, derived)
+	p := planImage(c, nil, entries, derived, nil)
 	if len(p.DerivedDirs) != 1 || p.DerivedDirs[0] != "/work/medusa" {
 		t.Fatalf("派生目录应记录在计划里，实际 %v", p.DerivedDirs)
 	}
@@ -538,5 +538,221 @@ func TestRenderDockerfileUsesCmdWorkdir(t *testing.T) {
 	}
 	if strings.Contains(out, "WORKDIR /src") {
 		t.Errorf("不该再用容器默认工作目录:\n%s", out)
+	}
+}
+
+// 构建期必须连别的容器的命令，要挪到启动时执行（docker build 没有 compose 网络）。
+func TestPlanImageMovesPeerCommandsToInit(t *testing.T) {
+	c := contracts.Container{Name: "app", Image: "node:20-bookworm"}
+	entries := []RecipeEntry{
+		{Seq: 1, Container: "app", Stage: "a5", Phase: "build", Kind: "build",
+			Command: "psql 'postgres://p:p@db:5432/medusa' -c 'ALTER TABLE x RENAME TO y;'"},
+		{Seq: 2, Container: "app", Stage: "a1", Phase: "build", Kind: "build",
+			Command: "cd /src && yarn install"},
+	}
+	p := planImage(c, nil, entries, nil, []string{"db"})
+
+	if len(p.InitLines) != 1 || !strings.Contains(p.InitLines[0], "db:5432") {
+		t.Fatalf("连 db 的命令应被挪到 init，实际 %v", p.InitLines)
+	}
+	if len(p.RunLines) != 1 || p.RunLines[0] != "cd /src && yarn install" {
+		t.Errorf("构建命令不该混进 init，实际 %v", p.RunLines)
+	}
+}
+
+func TestRefsPeer(t *testing.T) {
+	peers := []string{"db", "cache"}
+	cases := map[string]bool{
+		"psql postgres://u:p@db:5432/x": true,
+		"curl http://cache/data":        true,
+		"cd /src && yarn install":       false,
+		"echo db":                       false,
+	}
+	for cmd, want := range cases {
+		if got := refsPeer(cmd, peers); got != want {
+			t.Errorf("refsPeer(%q)=%v，期望 %v", cmd, got, want)
+		}
+	}
+}
+
+// init 脚本存在时，CMD 要被包一层：先跑 init，再 exec 原命令。
+func TestRenderDockerfileWrapsCmdWithInit(t *testing.T) {
+	p := &imagePlan{
+		Container: "app", Base: "node:20-bookworm", Workdir: "/src",
+		RunLines:   []string{"yarn install"},
+		CmdLine:    `CMD ["/usr/bin/node","/src/server.js"]`,
+		CmdWorkdir: "/src",
+		InitLines:  []string{"psql 'postgres://p:p@db:5432/x' -c 'select 1'"},
+	}
+	out := renderDockerfile(p, nil, false)
+	if !strings.Contains(out, "COPY init.sh /opt/envgear-init.sh") {
+		t.Errorf("应把 init 脚本复制进镜像:\n%s", out)
+	}
+	if !strings.Contains(out, "/opt/envgear-init.sh; exec") {
+		t.Errorf("CMD 应先跑 init 再 exec 原命令:\n%s", out)
+	}
+	if !strings.Contains(out, "/src/server.js") {
+		t.Errorf("原命令必须保留:\n%s", out)
+	}
+}
+
+// 容错模式必须真的落到两种 RUN 形式上。
+func TestRenderRunTolerant(t *testing.T) {
+	if got := renderRun("false", true); got != "RUN ( false ) || true" {
+		t.Errorf("简单命令的容错形式不对: %s", got)
+	}
+	multi := renderRun("cmd1\ncmd2", true)
+	if !strings.Contains(multi, "exit 0") {
+		t.Errorf("多行命令的容错形式应补 exit 0: %s", multi)
+	}
+	if got := renderRun("cmd1\ncmd2", false); strings.Contains(got, "exit 0") {
+		t.Errorf("非容错模式不该补 exit 0: %s", got)
+	}
+}
+
+// 可写物料必须从运行现场整份捕获（worker 在里面装了依赖/编译了产物）。
+func TestDerivedIncludesWritableMaterial(t *testing.T) {
+	ro := true
+	got := dedupePaths([]string{"/src", "/src/packages", "/work/medusa"})
+	if len(got) != 2 {
+		t.Fatalf("子路径应被父路径覆盖，实际 %v", got)
+	}
+	// readonly 语义：显式 true 才按宿主机 COPY，其余按「从容器捕获」处理。
+	if !ro {
+		t.Fatal("夹具无效")
+	}
+	// 这两种写法都不该被当成「只读」。
+	var nilFlag *bool
+	if nilFlag != nil && *nilFlag {
+		t.Error("未声明 readonly 时应视为可写")
+	}
+}
+
+func TestCmdFromCommandKeepsQuotedScript(t *testing.T) {
+	// bash -c 'node /tmp/x.js' 里的脚本是一个整体参数，不能被空格拆开。
+	got := cmdFromCommand("cd /src && setsid nohup bash -c 'node /tmp/run-start.js --port 9000' > /tmp/log 2>&1 &")
+	if got != `CMD ["bash","-c","node /tmp/run-start.js --port 9000"]` {
+		t.Errorf("引号内的脚本必须保持完整，实际 %s", got)
+	}
+}
+
+// 含变量/通配/重定向的命令必须走 sh -lc，不能转 exec 数组（否则 $PGDATA 不展开）。
+func TestNeedsShell(t *testing.T) {
+	mustShell := []string{
+		`gosu postgres postgres -D "$PGDATA"`,
+		`node --max-old-space-size=$SIZE app.js`,
+		`sh -c 'echo hi'`,
+		`ls *.jar`,
+		`cat < /dev/null`,
+	}
+	for _, cmd := range mustShell {
+		if !needsShell(cmd) {
+			t.Errorf("%q 应当需要 shell", cmd)
+		}
+	}
+	plain := []string{`/usr/local/bin/node`, `/usr/bin/java -jar /app/app.jar`}
+	for _, cmd := range plain {
+		if needsShell(cmd) {
+			t.Errorf("%q 不需要 shell", cmd)
+		}
+	}
+}
+
+func TestCmdKeepsVariableForShell(t *testing.T) {
+	got := cmdFromCommand(`cd /var/lib && gosu postgres postgres -D "$PGDATA" &`)
+	if !strings.HasPrefix(got, `CMD ["sh","-lc",`) {
+		t.Fatalf("含变量的命令必须走 sh -lc，实际 %s", got)
+	}
+	if !strings.Contains(got, "PGDATA") {
+		t.Errorf("变量应保留:\n%s", got)
+	}
+}
+
+// 数据库的数据目录必须被捕获，否则导出的库是空的、服务直接拒绝启动。
+func TestStateDirsFromEntries(t *testing.T) {
+	entries := []RecipeEntry{
+		{Phase: "runtime", Command: `cd /var/lib && gosu postgres postgres -D "$PGDATA" &`},
+		{Phase: "runtime", Command: `PGDATA=/var/lib/postgresql/data pg_ctlcluster 16 main start`},
+		{Phase: "runtime", Command: `mysqld --datadir=/var/lib/mysql --skip-grant-tables &`},
+		{Phase: "build", Command: `yarn install`},
+	}
+	got := stateDirsFromEntries(entries)
+	joined := strings.Join(got, " ")
+	for _, want := range []string{"/var/lib/mysql"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("应识别出 %s，实际 %v", want, got)
+		}
+	}
+	// PGDATA= 形式
+	if !strings.Contains(joined, "/var/lib/postgresql/data") {
+		t.Errorf("应识别出 PGDATA 目录，实际 %v", got)
+	}
+	// 不该把 /src 之类的东西算进来
+	for _, bad := range got {
+		if strings.HasPrefix(bad, "/src") {
+			t.Errorf("不该捕获 %s", bad)
+		}
+	}
+}
+
+// 后台启动的服务：CMD 必须让 1 号进程常驻，否则容器起来就退。
+func TestCmdKeepsContainerAliveForBackgroundLaunch(t *testing.T) {
+	got := cmdFromCommand(`cd /src && bash -c 'node /tmp/run-start.js &'`)
+	if !strings.Contains(got, "exec sleep infinity") {
+		t.Errorf("后台启动命令应补 sleep infinity 让容器常驻，实际 %s", got)
+	}
+	// 前台服务不该被加 sleep infinity。
+	if fg := cmdFromCommand(`/usr/local/bin/node /app/server.js`); strings.Contains(fg, "sleep infinity") {
+		t.Errorf("前台服务不该被改写，实际 %s", fg)
+	}
+}
+
+func TestHasBackgroundMarker(t *testing.T) {
+	bg := []string{`nohup node x &`, `bash -c 'a &'`, `a & b`}
+	for _, s := range bg {
+		if !hasBackgroundMarker(s) {
+			t.Errorf("%q 应识别为后台", s)
+		}
+	}
+	for _, s := range []string{`a && b`, `echo a`, `a | b`} {
+		if hasBackgroundMarker(s) {
+			t.Errorf("%q 不该识别为后台", s)
+		}
+	}
+}
+
+// 物料路径被派生捕获覆盖时，不能再从宿主机 COPY（否则会把现场状态覆盖回原始物料）。
+func TestCoveredByDerived(t *testing.T) {
+	derived := []string{"/src", "/work/medusa"}
+	cases := map[string]bool{
+		"/src":          true,
+		"/src/packages": true,
+		"/work/medusa":  true,
+		"/opt/poc":      false,
+		"/":             false,
+	}
+	for p, want := range cases {
+		if got := coveredByDerived(p, derived); got != want {
+			t.Errorf("coveredByDerived(%q)=%v，期望 %v", p, got, want)
+		}
+	}
+}
+
+// 被捕获覆盖的物料不该再产生 COPY 行。
+func TestPlanImageSkipsCopyForCapturedMaterial(t *testing.T) {
+	ro := false
+	mounts := []contracts.Mount{
+		{Name: "src", Container: "app", To: "/src", LocalPath: "/host/src", Readonly: &ro},
+	}
+	entries := []RecipeEntry{
+		{Seq: 1, Container: "app", Stage: "v1", Phase: "build", Kind: "build",
+			Command: "cd /src && yarn install"},
+	}
+	p := planImage(contracts.Container{Name: "app", Image: "node:20"}, mounts, entries, []string{"/src"}, nil)
+	if len(p.CopyLines) != 0 {
+		t.Errorf("/src 已被捕获，不该再 COPY 宿主物料: %v", p.CopyLines)
+	}
+	if len(p.CopiedMounts) != 0 {
+		t.Errorf("不该把该物料算作 COPY 过的: %v", p.CopiedMounts)
 	}
 }

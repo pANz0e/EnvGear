@@ -102,7 +102,7 @@ func TestPlanImageUsesDeclaredKind(t *testing.T) {
 		{Seq: 3, Container: "app", Stage: "v2", Phase: "build",
 			Command: "mkdir -p /work"},
 	}
-	p := planImage(c, nil, entries, nil)
+	p := planImage(c, nil, entries, nil, nil)
 
 	if len(p.RunLines) != 2 {
 		t.Fatalf("应保留 2 条构建命令，实际 %v", p.RunLines)

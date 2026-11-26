@@ -142,7 +142,7 @@ func TestNormalizeInfersFetchedOriginFromSHA(t *testing.T) {
 func TestMountReadonlyDefaultsToTrue(t *testing.T) {
 	m := Mount{}
 	if !m.IsReadonly() {
-		t.Error("未配置 readonly 时必须默认为只读（保护物料不被就地修改）")
+		t.Error("未配置 readonly 时 IsReadonly 应回落到 true（保留字段语义）")
 	}
 	f := false
 	m.Readonly = &f

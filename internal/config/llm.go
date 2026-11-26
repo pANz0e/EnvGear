@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -195,6 +196,14 @@ type RuntimeCfg struct {
 	RollbackOnRetry *bool `yaml:"rollback_on_retry"`
 	// Cleanup 取 keep（默认）或 remove：任务结束后是否回收容器与快照镜像。
 	Cleanup string `yaml:"cleanup"`
+	// ReadyTimeoutSec 是等待容器就绪的上限（秒）。
+	// 就绪是「等出来的」：postgres 首次启动要 initdb，服务 Up 的瞬间还没监听。
+	ReadyTimeoutSec int `yaml:"ready_timeout_sec"`
+	// ResourceBudgetRatio 是「一轮任务的容器资源总量」占宿主可用量的比例上限。
+	//
+	// 计划里的 cpus/memory 是 planner 按经验写的，它并不知道跑在哪台机器上；
+	// 超配会被内核直接 OOM 掉。这个比例把总量封在宿主的一个安全区间内（默认 0.4）。
+	ResourceBudgetRatio float64 `yaml:"resource_budget_ratio"`
 	// ImageMirror 是镜像加速器前缀（例如 docker.m.daocloud.io）。
 	// 拉取顺序固定为：本地 → 官方 → 加速器；留空则只试本地与官方。
 	ImageMirror string `yaml:"image_mirror"`
@@ -204,6 +213,26 @@ type RuntimeCfg struct {
 }
 
 // RollbackEnabled 返回是否在重试前回滚（未配置时默认开启）。
+
+// ReadyTimeout 返回等待容器就绪的上限（默认 120 秒，至少 10 秒）。
+func (r RuntimeCfg) ReadyTimeout() time.Duration {
+	sec := r.ReadyTimeoutSec
+	if sec < 10 {
+		sec = 120
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// ResourceBudgetRatioValue 返回资源预算比例（默认 0.4，合法范围 0.1~1）。
+//
+// 计划里的 cpus/memory 是 planner 按经验写的，它并不知道跑在哪台机器上；
+// 超配会被内核直接 OOM。这个比例把「一整轮任务」的总量封在宿主的安全区间内。
+func (r RuntimeCfg) ResourceBudgetRatioValue() float64 {
+	if r.ResourceBudgetRatio >= 0.1 && r.ResourceBudgetRatio <= 1 {
+		return r.ResourceBudgetRatio
+	}
+	return 0.4
+}
 func (r RuntimeCfg) RollbackEnabled() bool {
 	if r.RollbackOnRetry == nil {
 		return true

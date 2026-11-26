@@ -46,6 +46,11 @@ type imagePlan struct {
 	// LaunchStage 是被翻译成 CMD 的那个 stage，用来推导容器启动顺序。
 	LaunchStage string
 
+	// InitLines 是「构建期必须连别的容器」的命令。
+	// docker build 阶段没有 compose 网络，这类命令必然失败（psql 连不上 db），
+	// 所以它们被挪到容器启动时先跑一遍（见 init.sh）。
+	InitLines []string
+
 	// BuildKept / ProbeSkipped 是翻译期的统计，写进日志便于判断配方质量。
 	BuildKept    int
 	ProbeSkipped int
@@ -134,11 +139,35 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 			}
 		}
 		derived := detectDerivedDirs(byContainer[c.Name], containerMounts)
+		// 可写的物料也要从**运行现场**整份捕获。
+		//
+		// 因为物料是容器内的一份可写副本：worker 会在里面 yarn install、编译产物，
+		// 这些都在容器层里、不在宿主机那份物料里。只按宿主机物料 COPY 进去，
+		// 镜像里就会没有 node_modules / dist（medusa 那轮就是这样缺依赖的）。
+		// 只有显式声明 readonly 的物料才保持「按宿主机原样 COPY」。
+		for _, m := range containerMounts {
+			if m.Readonly != nil && *m.Readonly {
+				continue
+			}
+			derived = append(derived, strings.TrimSuffix(strings.TrimSpace(m.To), "/"))
+		}
+		// 数据库这类容器的状态在数据目录里（initdb 出来的 /var/lib/postgresql/data），
+		// 它既不是物料也没被任何 tar/cp 命令创建，但**不捕获就会变成一个空库**：
+		// 镜像里的 postgres 起来时找不到 postgresql.conf，直接退出（medusa 那轮踩过）。
+		// 启动命令自己就写明了数据目录在哪（postgres 的 -D、mysql 的 --datadir），照着捕获。
+		derived = append(derived, stateDirsFromEntries(byContainer[c.Name])...)
+		// 命令里写的是 `-D $PGDATA` 这种变量时，向容器问出真实路径。
+		if referencesVar(byContainer[c.Name], "PGDATA") {
+			if v := st.Control.EnvValue(ctx, st.ResolveTarget(c.Name), "PGDATA"); v != "" {
+				derived = append(derived, strings.TrimSuffix(v, "/"))
+			}
+		}
+		derived = dedupePaths(derived)
 		if len(derived) > 0 {
 			st.Log.Info("检测到派生目录（将从运行现场捕获）",
 				"container", c.Name, "dirs", strings.Join(derived, ", "))
 		}
-		plan := planImage(c, g.Mounts, byContainer[c.Name], derived)
+		plan := planImage(c, g.Mounts, byContainer[c.Name], derived, peersOf(g, c.Name))
 		if plan == nil {
 			st.Log.Warn("容器没有可翻译的命令，跳过", "container", c.Name)
 			continue
@@ -205,7 +234,7 @@ func groupByContainer(entries []RecipeEntry) map[string][]RecipeEntry {
 //  3. phase=verify 的命令直接丢弃：那些是检查，不是环境构建。
 //  4. 物料只在「命令里真的引用过它的容器内路径」时才 COPY。
 //  5. 最后一条后台启动命令变成 CMD，其余 runtime 命令仍然是 RUN。
-func planImage(c contracts.Container, mounts []contracts.Mount, entries []RecipeEntry, derived []string) *imagePlan {
+func planImage(c contracts.Container, mounts []contracts.Mount, entries []RecipeEntry, derived, peers []string) *imagePlan {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -258,6 +287,12 @@ func planImage(c contracts.Container, mounts []contracts.Mount, entries []Recipe
 	// 的情况（实测：CVE 的 ldap_listener.py 就是这样丢的）。
 	for _, e := range entries {
 		for _, m := range mine {
+			// 已经被「运行现场捕获」覆盖的物料不再从宿主机 COPY：
+			// 否则后面的 COPY 会把捕获到的真实状态覆盖回原始物料
+			// （medusa 那轮 /src 里的 LF 文件被宿主机 CRLF 副本盖掉，容器直接起不来）。
+			if coveredByDerived(m.To, plan.DerivedDirs) {
+				continue
+			}
 			if usesMount(e, m) {
 				addCopy(m)
 			}
@@ -328,7 +363,15 @@ func planImage(c contracts.Container, mounts []contracts.Mount, entries []Recipe
 			}
 		}
 
-		// ⑧ 后台长任务改写成前台：docker RUN 天生同步，去掉 `&` 才能真的等它做完。
+		// ⑧ 需要连别的容器的命令（例如 psql 连 db、curl 连 peer）→ 挪到启动时执行。
+		if refsPeer(e.Command, peers) {
+			plan.InitLines = append(plan.InitLines, e.Command)
+			plan.Notes = append(plan.Notes,
+				fmt.Sprintf("挪到启动时执行（构建期连不上其他容器）：`%s`", oneLine(e.Command, 110)))
+			continue
+		}
+
+		// ⑨ 后台长任务改写成前台：docker RUN 天生同步，去掉 `&` 才能真的等它做完。
 		cmd := e.Command
 		if isBackgrounded(cmd) {
 			if fg := foregroundBuild(cmd); fg != "" {
@@ -354,6 +397,37 @@ func planImage(c contracts.Container, mounts []contracts.Mount, entries []Recipe
 			shellOrExec(c.ReadyCheck.Cmd)
 	}
 	return plan
+}
+
+// peersOf 返回某个容器之外的其它容器名（@control 不算）。
+func peersOf(g *contracts.Guide, self string) []string {
+	var out []string
+	for _, c := range g.Containers {
+		if c.Name == self || c.Name == exec.ControlTarget {
+			continue
+		}
+		out = append(out, c.Name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// refsPeer 判断命令是否引用了同网络里的其他容器。
+//
+// 判据很窄：出现 `<peer>:`（host:port）或 `<peer>/`（URL 路径）这种用法。
+// 之所以要单独识别，是因为这类命令**在 docker build 阶段一定失败**：
+// build 不接入 compose 网络，`db` 这个名字根本解析不了。
+func refsPeer(cmd string, peers []string) bool {
+	if len(peers) == 0 {
+		return false
+	}
+	joined := joinContinuations(cmd)
+	for _, p := range peers {
+		if strings.Contains(joined, p+":") || strings.Contains(joined, p+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // usesMount 判断命令是否引用了某个挂载点。
@@ -445,7 +519,10 @@ func cmdFromCommand(cmd string) string {
 		return `CMD ["sh","-lc","true"]`
 	}
 
-	fields := strings.Fields(seg)
+	// 必须用**引号感知**的分词：`bash -c 'node /tmp/run-start.js'` 里的脚本
+	// 是一个整体参数，用 strings.Fields 会把它拆碎，最终 CMD 变成一个
+	// 语法坏掉的数组（实测就是这样把导出容器启动搞挂的）。
+	fields := splitWords(seg)
 	for len(fields) > 0 && isLauncherPrefix(fields[0]) {
 		fields = fields[1:]
 	}
@@ -454,8 +531,18 @@ func cmdFromCommand(cmd string) string {
 	}
 	seg = strings.Join(fields, " ")
 
-	// 含 shell 元字符的命令没法安全地转 exec 形式，退回 sh -lc（此时已无后台化）。
-	if strings.ContainsAny(seg, "|;&") || strings.Contains(seg, "$(") || strings.Contains(seg, "`") {
+	// 只要命令里有任何需要 shell 解释的东西，就必须用 sh -lc，不能转 exec 数组。
+	//
+	// exec 形式不经过 shell：`postgres -D "$PGDATA"` 里的 $PGDATA 会原样传进去，
+	// 变成字面上的 "/$PGDATA"（medusa 那轮 db 容器就是这么起不来的）。
+	if needsShell(seg) {
+		// 启动命令里如果本身就是「后台起服务」，那么 shell 会立刻退出、
+		// 容器跟着退出（medusa 的导出容器起来 1 秒就 Exited(0)）。
+		// 补一句 exec sleep infinity 让 1 号进程常驻；服务是否真的活着，
+		// 由 HEALTHCHECK / 验收探针判定，而不是靠容器状态。
+		if hasBackgroundMarker(seg) {
+			seg = seg + "; exec sleep infinity"
+		}
 		return fmt.Sprintf("CMD [\"sh\",\"-lc\",\"%s\"]", escapeJSON(seg))
 	}
 	quoted := make([]string, 0, len(fields))
@@ -463,6 +550,25 @@ func cmdFromCommand(cmd string) string {
 		quoted = append(quoted, `"`+escapeJSON(unquoteToken(p))+`"`)
 	}
 	return "CMD [" + strings.Join(quoted, ",") + "]"
+}
+
+// reBackground 匹配单独的后台符号 `&`（排除 &&）。
+var reBackground = regexp.MustCompile(`(^|[^&])&([^&]|$)`)
+
+// hasBackgroundMarker 判断命令里是否有「后台运行」的写法。
+func hasBackgroundMarker(cmd string) bool {
+	return reBackground.MatchString(cmd)
+}
+
+// needsShell 判断一条命令是否必须交给 shell 解释。
+//
+// exec 形式（CMD ["prog","arg"]）不经过 shell，所以任何变量展开、通配、
+// 重定向、管道、命令替换都会失效。宁可退回 sh -lc，也不要让容器悄悄跑错。
+func needsShell(cmd string) bool {
+	return strings.ContainsAny(cmd, "$`|;&<>()*~") ||
+		strings.Contains(cmd, "&&") ||
+		strings.Contains(cmd, "'") ||
+		strings.Contains(cmd, `"`)
 }
 
 // reCdPath 匹配 `cd <dir>` 里的目录。
@@ -705,16 +811,58 @@ func impliedDirs(runLines []string) []string {
 // （实测踩过两次：`set +e` 换行 `run() {...}` 直接语法错误；`cat <<'EOF'` 被
 // BuildKit 判成 unterminated heredoc）。JSON 字符串里用 \n 保留真实换行，
 // 整段脚本原样交给 sh -lc——这正是原环境里的执行方式，1:1 对应。
+// renderRun 把一条命令渲染成 RUN 行。
+//
+// tolerant 为 true 时无论命令怎么失败都不中断构建——用于「逐条剔除太贵」时
+// 先把镜像做出来的兜底路径。注意 tolerat 必须真的落到两条分支上：
+// 曾经只在简单命令分支加了 || true，多行/heredoc 走的是 exec 形式而被漏掉，
+// 结果容错重建照样失败（medusa 那轮踩过）。
 func renderRun(cmd string, tolerant bool) string {
 	script := strings.ReplaceAll(cmd, "\r\n", "\n")
 	if !strings.Contains(script, "\n") && !strings.Contains(script, "<<") {
+		if tolerant {
+			return "RUN ( " + script + " ) || true"
+		}
 		return "RUN " + script
+	}
+	if tolerant {
+		// exec 形式（sh -lc 脚本）没有 || true 可用，改成在脚本末尾补 exit 0。
+		script += "\nexit 0"
 	}
 	raw, err := json.Marshal([]string{"sh", "-lc", script})
 	if err != nil {
 		return "RUN " + strings.ReplaceAll(script, "\n", " ")
 	}
 	return "RUN " + string(raw)
+}
+
+// init.sh 的固定位置：构建上下文里的文件名与镜像内的路径。
+const (
+	initScriptName = "init.sh"
+	initScriptPath = "/opt/envgear-init.sh"
+)
+
+// wrapCmdWithInit 把 CMD 包一层：先跑 init 脚本，再把原命令 exec 成 1 号进程。
+//
+// 用 `;` 而不是 `&&`：init 失败不应该连累服务启动（它多半只是补一些
+// 幂等的初始化），失败信息会留在容器日志里。
+func wrapCmdWithInit(cmdLine, script string) string {
+	const prefix = "CMD "
+	if !strings.HasPrefix(cmdLine, prefix) {
+		// 没有 CMD（例如纯一次性容器）：直接以 init 脚本作为命令。
+		raw, _ := json.Marshal([]string{"sh", "-lc", script})
+		return "CMD " + string(raw)
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(cmdLine, prefix)), &args); err != nil || len(args) == 0 {
+		return cmdLine
+	}
+	wrapped := append([]string{"sh", "-lc", script + `; exec "$@"`, "--"}, args...)
+	raw, err := json.Marshal(wrapped)
+	if err != nil {
+		return cmdLine
+	}
+	return "CMD " + string(raw)
 }
 
 // mergeDeps 合并显式依赖与从 DAG 推导出的依赖（去重、排序）。
@@ -1060,6 +1208,20 @@ func detectDerivedDirs(entries []RecipeEntry, mounts []contracts.Mount) []string
 	return roots
 }
 
+// coveredByDerived 判断某个路径是否已被派生捕获覆盖。
+func coveredByDerived(p string, derived []string) bool {
+	p = strings.TrimSuffix(strings.TrimSpace(p), "/")
+	if p == "" {
+		return false
+	}
+	for _, d := range derived {
+		if p == d || strings.HasPrefix(p, strings.TrimSuffix(d, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // matchDerived 判断命令是否引用了某个派生目录，返回命中的那个根。
 func matchDerived(cmd string, derived []string) string {
 	joined := joinContinuations(cmd)
@@ -1071,9 +1233,93 @@ func matchDerived(cmd string, derived []string) string {
 	return ""
 }
 
+// referencesVar 判断命令里是否引用了某个环境变量。
+func referencesVar(entries []RecipeEntry, name string) bool {
+	needle := "$" + name
+	for _, e := range entries {
+		if strings.Contains(e.Command, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// reDataDir 匹配常见的「数据目录」写法。
+var reDataDir = regexp.MustCompile(`(?:\s-D\s+|\s--datadir[= ]|\s-dataDir\s+)(/[^\s;&|"']+)`)
+
+// rePgDataEnv 匹配 PGDATA=/path 形式。
+var rePgDataEnv = regexp.MustCompile(`PGDATA=(/[^\s;&|"']+)`)
+
+// stateDirsFromEntries 从命令里找出「服务状态所在的目录」。
+//
+// 只认启动类命令里显式写出的数据目录（postgres -D、mysql --datadir、PGDATA=）。
+// 这些目录在原始环境里是 worker 初始化出来的，导出时必须整份捕获，
+// 否则镜像里的服务会面对一个空目录直接拒绝启动。
+func stateDirsFromEntries(entries []RecipeEntry) []string {
+	var out []string
+	for _, e := range entries {
+		if e.Phase != "runtime" && e.Phase != "build" {
+			continue
+		}
+		joined := joinContinuations(e.Command)
+		for _, m := range reDataDir.FindAllStringSubmatch(joined, -1) {
+			out = append(out, strings.TrimSuffix(m[1], "/"))
+		}
+		for _, m := range rePgDataEnv.FindAllStringSubmatch(joined, -1) {
+			out = append(out, strings.TrimSuffix(m[1], "/"))
+		}
+	}
+	return out
+}
+
+// dedupePaths 去重并去掉被父路径覆盖的子路径。
+func dedupePaths(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range in {
+		if p == "" || p == "/" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	var roots []string
+	for _, d := range out {
+		covered := false
+		for _, r := range roots {
+			if strings.HasPrefix(d, r+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			roots = append(roots, d)
+		}
+	}
+	return roots
+}
+
 // derivedCopyName 是派生目录在构建上下文里的物化名字。
 func derivedCopyName(p string) string {
 	return "derived-" + safeName(strings.TrimPrefix(p, "/"))
+}
+
+// renderInitScript 生成启动时执行的脚本。
+//
+// 每条命令独立执行、失败不影响后续（`set +e` 的默认行为），
+// 这样一条初始化命令失败不会让服务起不来，问题会体现在服务自己的日志里。
+func renderInitScript(cmds []string) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("# 由 EnvGear 生成：这些命令在构建期连不上其他容器，挪到启动时执行。\n")
+	for _, cmd := range cmds {
+		b.WriteString(cmd)
+		if !strings.HasSuffix(strings.TrimSpace(cmd), ";") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
 }
 
 // renderDockerfile 生成 Dockerfile 文本。drop 里的命令行会被剔除（构建复现失败时用）。
@@ -1103,7 +1349,11 @@ func renderDockerfile(p *imagePlan, drop map[string]bool, tolerant bool) string 
 		for _, d := range p.DerivedDirs {
 			// 用 ADD + tar 而不是 COPY 目录：node_modules 里大量是符号链接，
 			// Windows 宿主机上 docker cp 出来的副本会把链接变成普通文件而失效。
-			fmt.Fprintf(&b, "ADD materials/%s.tar %s\n", derivedCopyName(d), path.Dir(d)+"/")
+			parent := path.Dir(d)
+			if parent != "/" {
+				parent += "/"
+			}
+			fmt.Fprintf(&b, "ADD materials/%s.tar %s\n", derivedCopyName(d), parent)
 		}
 		b.WriteString("\n")
 	}
@@ -1154,7 +1404,11 @@ func renderDockerfile(p *imagePlan, drop map[string]bool, tolerant bool) string 
 		b.WriteString(p.HealthLine)
 		b.WriteString("\n")
 	}
-	if p.CmdLine != "" {
+	if len(p.InitLines) > 0 {
+		// 启动前先跑一遍「构建期连不上其他容器」的命令。
+		fmt.Fprintf(&b, "COPY %s %s\n", initScriptName, initScriptPath)
+		fmt.Fprintf(&b, "%s\n", wrapCmdWithInit(p.CmdLine, initScriptPath))
+	} else if p.CmdLine != "" {
 		b.WriteString(p.CmdLine)
 		b.WriteString("\n")
 	}
@@ -1256,6 +1510,12 @@ func (p *ExportPhase) writeContainerFiles(root string, plan *imagePlan, c contra
 	dir := filepath.Join(root, safeName(c.Name))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	if len(plan.InitLines) > 0 {
+		body := renderInitScript(plan.InitLines)
+		if err := writeText(filepath.Join(dir, initScriptName), body); err != nil {
+			return err
+		}
 	}
 	if err := writeText(filepath.Join(dir, "Dockerfile"), renderDockerfile(plan, nil, false)); err != nil {
 		return err
@@ -1389,7 +1649,39 @@ type exportService struct {
 	Environment   map[string]string `yaml:"environment,omitempty"`
 	Ports         []string          `yaml:"ports,omitempty"`
 	Networks      []string          `yaml:"networks,omitempty"`
-	DependsOn     []string          `yaml:"depends_on,omitempty"`
+	// DependsOn 用长格式：只有这样才能表达「等到健康再启动」。
+	// 列表形式只保证先启动，对 postgres 这种需要初始化完才能连的服务是不够的。
+	DependsOn map[string]exportDepend `yaml:"depends_on,omitempty"`
+}
+
+// exportDepend 是 compose 的依赖条件。
+type exportDepend struct {
+	Condition string `yaml:"condition,omitempty"`
+}
+
+// exportDeps 把「依赖哪些服务」翻译成 compose 的长格式。
+//
+// 带健康检查的服务用 service_healthy：这样 app 启动时 db 已经初始化完，
+// 不会出现「容器起来了但连不上」的竞态。没有健康检查的只能退化成 service_started。
+func exportDeps(names []string, healthChecked map[string]bool, self string) map[string]exportDepend {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make(map[string]exportDepend, len(names))
+	for _, n := range names {
+		if n == "" || n == self {
+			continue
+		}
+		cond := "service_started"
+		if healthChecked[n] {
+			cond = "service_healthy"
+		}
+		out[n] = exportDepend{Condition: cond}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 type exportCompose struct {
@@ -1473,6 +1765,19 @@ func writeExportCompose(dir, taskID string, g *contracts.Guide, plans []*imagePl
 		Networks: map[string]exportNetwork{"env": {Name: netName}},
 	}
 
+	// 哪些服务在镜像里带了 HEALTHCHECK（决定依赖条件能否用 service_healthy）。
+	healthChecked := map[string]bool{}
+	for _, p := range plans {
+		for i := range g.Containers {
+			if g.Containers[i].Name != p.Container {
+				continue
+			}
+			if rc := g.Containers[i].ReadyCheck; rc != nil && strings.TrimSpace(rc.Cmd) != "" {
+				healthChecked[p.Container] = true
+			}
+		}
+	}
+
 	for _, p := range plans {
 		var c *contracts.Container
 		for i := range g.Containers {
@@ -1484,19 +1789,29 @@ func writeExportCompose(dir, taskID string, g *contracts.Guide, plans []*imagePl
 		if c == nil {
 			continue
 		}
+		// 注意：这里**不写** working_dir。
+		//
+		// WORKDIR 由 Dockerfile 决定（它是从启动命令里的 cd 推出来的）。
+		// compose 的 working_dir 会覆盖镜像里的 WORKDIR，一旦两者不一致，
+		// 服务就会在错误的目录里启动（medusa 报「必须在 Medusa 项目根目录运行」就是这么来的）。
 		svc := exportService{
 			Build:         exportBuild{Context: "./" + safeName(c.Name), Dockerfile: "Dockerfile"},
 			ContainerName: projectName(taskID) + "-export-" + c.Name,
-			WorkingDir:    c.Workdir,
 			Environment:   c.Env,
 			Networks:      []string{"env"},
-			DependsOn:     mergeDeps(c.StartAfter, deps[c.Name]),
+			DependsOn:     exportDeps(mergeDeps(c.StartAfter, deps[c.Name]), healthChecked, c.Name),
 		}
 		for _, pub := range g.Network.Publish {
 			if pub.Container != c.Name {
 				continue
 			}
-			svc.Ports = append(svc.Ports, container.PortSpec(pub.HostPort, pub.ContainerPort))
+			// 导出产物一律用**随机宿主端口**。
+			//
+			// 两个原因：① 导出验证时运行期的容器还占着原端口（9000），固定端口会
+			// 直接撞上 driver failed programming external connectivity；
+			// ② 产物是给别人在自己机器上跑的，占死固定端口反而不友好。
+			// 容器内端口保持不变，验收探针也是在容器内执行的，不受影响。
+			svc.Ports = append(svc.Ports, container.PortSpec(0, pub.ContainerPort))
 		}
 		cf.Services[c.Name] = svc
 	}

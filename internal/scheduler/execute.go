@@ -516,6 +516,12 @@ func (e *ExecutePhase) rollbackTo(ctx context.Context, st *RunState, target, tag
 		st.Log.Error("重建容器失败，后续探针会失败", "target", target, "err", perr)
 		return false
 	}
+	// 重建出来的是**裸镜像**，物料必须重新复制进去——否则后续探针都会因为
+	// 「物料不见了」而失败，看起来像是业务问题，实际上是重建漏了这一步。
+	if merr := installMaterials(ctx, st, st.Control); merr != nil {
+		st.Log.Error("重建后复制物料失败", "target", target, "err", merr)
+		return false
+	}
 	return e.waitRunning(ctx, st, target)
 }
 

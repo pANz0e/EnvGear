@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"envgear/internal/container"
 	"envgear/internal/contracts"
@@ -46,6 +47,27 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 	}
 	st.Control = cp
 
+	// 资源预算：按宿主（Docker VM）可用量的一定比例封顶。
+	//
+	// 计划里的 cpus/memory 是**规划器按经验写的**，它并不知道这台机器有多大。
+	// 实测 medusa 那轮要了 6 CPU / 10Gi，而 Docker VM 只有 12 CPU / 7.4Gi——
+	// 内存直接超配，容器被 OOM 杀掉，后面所有探针都以「No such container」失败。
+	// 所以这里在启动前按比例压缩，并把「要了多少 / 给了多少」写进日志。
+	if capa, err := cp.Capacity(ctx); err != nil {
+		st.Log.Warn("读不到宿主资源，按计划原样分配", "err", err)
+	} else {
+		ratio := 0.4
+		if st.cfg != nil {
+			ratio = st.cfg.Tools.Runtime.ResourceBudgetRatioValue()
+		}
+		budget := capa.Budget(ratio)
+		st.Log.Info("资源预算",
+			"host", capa.String(),
+			"ratio", ratio,
+			"budget", budget.String())
+		clampResources(&topo, budget, st)
+	}
+
 	st.Log.Info("启动拓扑", "project", topo.Project, "network", container.NetworkName(topo),
 		"services", len(topo.Services))
 
@@ -75,6 +97,12 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 		st.ContainerNames[c.Name] = container.ContainerName(topo.Project, c.Name)
 	}
 
+	// 物料：复制进容器（不再是卷挂载）。放在就绪检查之前——
+	// 复制不依赖服务状态，先做完可以少等一轮。
+	if err := installMaterials(ctx, st, cp); err != nil {
+		return err
+	}
+
 	// 容器就绪检查。
 	for _, c := range g.Containers {
 		running, err := cp.Running(ctx, st.ResolveTarget(c.Name))
@@ -89,7 +117,7 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 		}
 	}
 
-	// 物料挂载校验：读不到物料的话，后面所有 stage 都会白跑。
+	// 物料可用性校验：读不到物料的话，后面所有 stage 都会白跑。
 	for _, m := range g.Mounts {
 		if m.Container == exec.ControlTarget || m.Container == "" || len(m.Check) == 0 {
 			continue
@@ -134,17 +162,8 @@ func BuildTopology(plan *contracts.Plan, taskID string) (container.Topology, err
 		if svc.WorkDir == "" {
 			svc.WorkDir = "/root"
 		}
-		// 物料挂载：只有声明给这个容器的才挂。
-		for _, m := range g.Mounts {
-			if m.Container != c.Name || strings.TrimSpace(m.LocalPath) == "" {
-				continue
-			}
-			svc.Mounts = append(svc.Mounts, container.Mount{
-				Source:   m.LocalPath,
-				Target:   m.To,
-				ReadOnly: m.IsReadonly(),
-			})
-		}
+		// 物料不再以卷的方式挂载：容器起来之后由 copyMaterialsTo 复制进去。
+		// 这样物料是容器文件系统的一部分，回滚/快照/导出三者看到的状态才一致。
 		// 对外发布端口。
 		for _, pub := range g.Network.Publish {
 			if pub.Container != c.Name {
@@ -181,15 +200,144 @@ func projectName(taskID string) string {
 	return name
 }
 
+// clampResources 把整轮任务的资源请求压到预算内。
+//
+// 策略是**按比例压缩**而不是逐个截断：保证各容器之间的相对大小不变，
+// 也让「谁更吃资源」这个计划里的意图得以保留。
+func clampResources(topo *container.Topology, budget container.Capacity, st *RunState) {
+	if topo == nil || len(topo.Services) == 0 {
+		return
+	}
+
+	var sumCPU float64
+	var sumMem int64
+	for _, s := range topo.Services {
+		sumCPU += s.CPUs
+		if n, err := container.ParseMemory(s.Memory); err == nil {
+			sumMem += n
+		}
+	}
+
+	cpuFactor, memFactor := 1.0, 1.0
+	if budget.CPUs > 0 && sumCPU > budget.CPUs {
+		cpuFactor = budget.CPUs / sumCPU
+	}
+	if budget.MemBytes > 0 && sumMem > budget.MemBytes {
+		memFactor = float64(budget.MemBytes) / float64(sumMem)
+	}
+	if cpuFactor == 1 && memFactor == 1 {
+		st.Log.Info("资源在预算内，按计划分配",
+			"cpus", fmt.Sprintf("%.1f", sumCPU), "memory", container.HumanBytes(sumMem))
+		return
+	}
+
+	for i := range topo.Services {
+		s := &topo.Services[i]
+		if cpuFactor < 1 {
+			s.CPUs = roundCPU(s.CPUs * cpuFactor)
+		}
+		if memFactor < 1 {
+			if n, err := container.ParseMemory(s.Memory); err == nil {
+				s.Memory = container.FormatMemory(roundMem(int64(float64(n) * memFactor)))
+			}
+		}
+		st.Log.Warn("压缩容器资源到预算内",
+			"container", s.Name,
+			"cpus", fmt.Sprintf("%.2f", s.CPUs), "memory", s.Memory)
+	}
+}
+
+// roundCPU 保留一位小数，且不低于 0.1 核。
+func roundCPU(v float64) float64 {
+	if v < 0.1 {
+		return 0.1
+	}
+	return float64(int(v*10+0.5)) / 10
+}
+
+// roundMem 取整到 MiB，且不低于 128MiB。
+func roundMem(v int64) int64 {
+	const minMem = 128 << 20
+	if v < minMem {
+		return minMem
+	}
+	return v / (1 << 20) * (1 << 20)
+}
+
+// installMaterials 把计划里声明的物料复制进对应容器。
+//
+// 为什么不用卷挂载：卷是宿主机目录，**不在容器层里**——回滚到快照时卷里的改动
+// 不会跟着回滚，快照也拍不到，导出时又得单独把宿主目录塞进构建上下文。
+// 三者口径不一致，环境状态就会「看起来回滚了、实际没有」。
+//
+// 复制进去之后：物料是容器文件系统的一部分，快照/回滚/导出看到的是同一份东西。
+//
+// 这个函数也会被「回滚后容器重建」的路径调用，所以必须**可重复执行**（幂等）。
+func installMaterials(ctx context.Context, st *RunState, cp *container.ControlPlane) error {
+	if st == nil || st.Plan == nil || cp == nil {
+		return nil
+	}
+	for _, m := range st.Plan.Guide.Mounts {
+		if m.Container == exec.ControlTarget || m.Container == "" {
+			continue
+		}
+		if strings.TrimSpace(m.LocalPath) == "" {
+			continue
+		}
+		target := st.ResolveTarget(m.Container)
+		st.Log.Info("复制物料进容器",
+			"material", m.Name, "container", m.Container,
+			"to", m.To, "readonly", m.IsReadonly())
+
+		if err := cp.CopyTo(ctx, target, m.LocalPath, m.To); err != nil {
+			return fmt.Errorf("物料 %s 复制进容器失败: %w", m.Name, err)
+		}
+		// 注意：这里**不**把物料设成只读。
+		//
+		// 「只读」原本是为了保护宿主目录不被 worker 写坏（那时物料是卷挂载，
+		// 容器里写的每个字节都落在宿主机上）。现在物料是容器内的**副本**，
+		// 宿主机那份天然安全，再 chmod 掉写权限只会挡住真正需要的事：
+		// 在物料目录里跑 npm/yarn install、make、改写配置……
+		// 副本被改坏也不怕：重试会回滚到快照，容器重建会重新复制一份。
+	}
+	return nil
+}
+
 // checkContainerReady 跑容器就绪检查：用计划里的 ready_check，缺省只看容器在跑。
 func checkContainerReady(ctx context.Context, st *RunState, c contracts.Container) error {
 	if c.ReadyCheck == nil || strings.TrimSpace(c.ReadyCheck.Cmd) == "" {
 		return nil
 	}
-	ok, results := runProbeSet(ctx, st, c.Name, []contracts.Probe{*c.ReadyCheck},
-		filepath.Join(st.OutDir, "evidence", "_prepare", "ready@"+c.Name), probeTimeout(st))
-	if !ok {
-		return fmt.Errorf("容器 %s 就绪检查未通过:\n%s", c.Name, probeSummary(results))
+	dir := filepath.Join(st.OutDir, "evidence", "_prepare", "ready@"+c.Name)
+
+	// 就绪是「等出来的」，不是「查一次就知道」的。
+	//
+	// postgres 首次启动要跑 initdb、JVM 应用要预热，容器 `Up` 的瞬间服务根本还没监听；
+	// 只探一次会把「还没起来」误判成「起不来」（medusa 那轮 db 就是这么被判死的）。
+	wait := 120 * time.Second
+	if st.cfg != nil {
+		wait = st.cfg.Tools.Runtime.ReadyTimeout()
 	}
-	return nil
+	deadline := time.Now().Add(wait)
+	attempt := 0
+	for {
+		attempt++
+		ok, results := runProbeSet(ctx, st, c.Name, []contracts.Probe{*c.ReadyCheck},
+			dir, probeTimeout(st))
+		if ok {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("容器 %s 在 %s 内仍未就绪（探测 %d 次）:\n%s",
+				c.Name, wait, attempt, probeSummary(results))
+		}
+		st.Log.Info("容器尚未就绪，等待后重试",
+			"container", c.Name, "attempt", attempt,
+			"reason", oneLine(probeSummary(results), 160))
+		select {
+		case <-time.After(3 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }

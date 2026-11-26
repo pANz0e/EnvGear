@@ -141,7 +141,7 @@ type Mount struct {
 	Check  []Probe `json:"check,omitempty" yaml:"check,omitempty"`
 }
 
-// IsReadonly 返回该挂载是否只读（未配置时默认只读）。
+// IsReadonly 返回该物料声明的只读标记（未配置时视为 true）。\n//\n// 注意：这个标记**不再用来改容器内权限**——物料是副本，宿主机原目录不会被动到。
 func (m Mount) IsReadonly() bool {
 	if m.Readonly == nil {
 		return true

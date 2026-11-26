@@ -1,4 +1,4 @@
-# 计划（plan.yaml / plan.json）字段说明 —— schema v2
+﻿# 计划（plan.yaml / plan.json）字段说明 —— schema v2
 
 本文档描述**当前**计划格式。v2 相对 v1 做了一次大修剪：
 删掉所有「声明了但没人读」的字段，把「给人看的备注」和「内核要读的契约」分到不同层级，
@@ -93,7 +93,7 @@ guide:
 | `ready_check` | ✅ | 容器就绪检查，**只能写纯净镜像上必然成立的条件** |
 | `start_after` | ✅ | 仅导出 compose 时的启动顺序（`depends_on`）；执行阶段不影响派发 |
 
-### 2.3 `guide.mounts[]` —— 物料 = 挂给某容器的某份东西
+### 2.3 `guide.mounts[]` —— 物料 = 复制进某容器的某份东西
 
 v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容器就写多条。
 
@@ -102,14 +102,14 @@ v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容�
 | `name` | ✅ | 物料名；`stage.pin.from: material:<名>` 会引用它 |
 | `container` | ✅ | 挂给哪个容器（必须存在） |
 | `local_path` | ✅ | 宿主机绝对路径。用户源码用 `--source` 的原值；规划期取得的用工具返回的路径 |
-| `to` | ✅ | 容器内挂载路径，必须绝对路径 |
-| `readonly` | ✅ | **未配置视为 `true`**（默认保护物料）。显式 `false` 才可写 |
+| `to` | ✅ | 容器内目标路径，必须绝对路径；容器启动后物料内容会被复制到这里 |
+| `readonly` | ❌ | 保留字段，**不影响容器内权限**。物料是副本，默认可写 |
 | `sha256` | 📋 | 外部取得的物料应给实测值（缺失只告警） |
 | `origin` | ✅ | `user`（用户提供）或 `fetched`（规划期取得）。空则按有无 sha256 推断 |
 | `check` | ✅ | 挂载后在容器内执行的校验（用容器内路径），失败则准备阶段失败 |
 
 > 关于「用户提供源码」：`origin: "user"` + `local_path` 指向用户目录。
-> 若构建需要就地写（如 `composer install` 生成 `vendor/`），必须 `readonly: false`。
+> 物料是容器内的副本：可以直接就地 `composer install` / `npm install`。宿主机上的 `local_path` 不受影响。
 
 ### 2.4 `guide.network`
 
@@ -231,11 +231,11 @@ v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容�
 
 ## 7. 记录「worker 用到了哪些物料」的方式（供导出用）
 
-构建配方 `recipe.jsonl` 每条记录带 `uses_mounts`，它是**命令文本里出现过的容器内挂载路径**。
+构建配方 `recipe.jsonl` 每条记录带 `uses_mounts`，它是**命令文本里出现过的物料容器内路径**。
 例如命令是 `tar xf /src/think-8.1.3.tar.gz -C /build`，`uses_mounts` 就是 `["/src"]`。
 
 导出 Dockerfile 时据此决定「哪些物料要 COPY、COPY 到哪」：物料声明的 `to` 就是 COPY 的目标目录。
-**命令里没出现过任何挂载路径的物料不会被 COPY**——这正是「怎么确定物料真的被 worker 用了」
+**命令里没出现过任何物料路径的物料不会被 COPY**——这正是「怎么确定物料真的被 worker 用了」
 的机械答案：看命令文本，不靠猜。
 
 已知局限：路径拼接（`cd /src && tar xf think.tar.gz`）、通过脚本间接引用、解包后的二次引用
