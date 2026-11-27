@@ -8,21 +8,20 @@ import (
 	"time"
 
 	"envgear/internal/agent"
-	"envgear/internal/contracts"
+	"envgear/internal/config"
 	"envgear/internal/llmlog"
 	"envgear/internal/prompts"
 )
 
-// 用一次「简单对话」把构建配方翻译成 Dockerfile。
+// 把容器的结构化事实翻译成 Dockerfile —— 整个过程只有一次模型对话，没有别的文本生成器。
 //
-// 为什么交给模型而不是纯代码：命令到 Dockerfile 的映射不是 1:1 的。
-// worker 写命令时带的是「执行意图」——`cd /src && yarn install > /tmp/y.log 2>&1`、
-// `timeout 300 make -j`, `bash -c '... &'`——而 Dockerfile 需要的是「构建意图」：
-// 合并连续命令、把 cd 提成 WORKDIR、去掉日志重定向、去掉探测包装。
-// 规则越堆越多，代码就越像在猜；这类翻译正是模型擅长的形态。
+// 职责边界（重要）：
+//   - 调度器负责「事实」：哪些命令属于这个容器、源码物料映射、依赖目录、构建期办不到的命令。
+//   - 模型负责「翻译」：合并 RUN、抽 WORKDIR、挑 CMD、处理后台化与日志重定向。
+//   - 调度器只保留**校验**：结构合规（FROM / COPY 源 / 不许 COPY 依赖目录），不合规就打回重译。
 //
-// 但**判定权仍在代码手里**：模型输出之后要过一遍硬校验（见 validateDockerfile），
-// 不合规就退回确定性的代码渲染器。模型只负责翻译，不负责决定「什么算合规」。
+// 这条边界是踩出来的：早先调度器自己用启发式识别启动命令、生成 CMD 文本，
+// 一旦识别没命中，模型连启动命令都看不到，导出的容器起来就退。
 
 // reFence 抠出 ```dockerfile 代码块。
 var reFence = regexp.MustCompile("(?s)```(?:dockerfile|Dockerfile)?\\s*\n(.*?)```")
@@ -31,12 +30,40 @@ var reFence = regexp.MustCompile("(?s)```(?:dockerfile|Dockerfile)?\\s*\n(.*?)``
 var reForbiddenCopy = regexp.MustCompile(
 	`(?im)^\s*(?:COPY|ADD)\s+.*(node_modules|/vendor/|^vendor/|\.venv|site-packages|/dist/|/target/|\.yarn/cache|__pycache__)`)
 
-// translateDockerfile 调一次模型，把配方翻成 Dockerfile。失败返回错误，由调用方回退。
-func (p *ExportPhase) translateDockerfile(ctx context.Context, st *RunState,
-	plan *imagePlan, entries []RecipeEntry) (string, error) {
+// repairContext 是「上一轮构建失败」的上下文，用于让模型自己修。
+//
+// 刻意只给**现象**（构建日志摘要 + 上一次的 Dockerfile），不告诉它"该删哪条命令"：
+// 判断哪一步不该重放，本来就该由它做。
+type repairContext struct {
+	Attempt  int
+	Failure  string
+	Previous string
+}
+
+// dockerfileTranslator 是「把事实翻译成 Dockerfile」的唯一入口。
+//
+// 导出阶段和导出验证阶段共用它：两者都要能重新翻译（验证失败时要请模型修正），
+// 所以不挂在某个 phase 上，避免两处各写一套。
+type dockerfileTranslator struct {
+	cfg      *config.File
+	resolved *config.Resolved
+	prompts  *prompts.Loader
+}
+
+// newTranslator 构造翻译器。
+func newTranslator(cfg *config.File, resolved *config.Resolved, pr *prompts.Loader) *dockerfileTranslator {
+	return &dockerfileTranslator{cfg: cfg, resolved: resolved, prompts: pr}
+}
+
+// translate 调一次模型，产出 Dockerfile 文本。
+func (p *dockerfileTranslator) translate(ctx context.Context, st *RunState,
+	spec *exportSpec, repair *repairContext) (string, error) {
 
 	if p.resolved == nil || p.prompts == nil || st == nil {
 		return "", fmt.Errorf("翻译所需配置缺失")
+	}
+	if spec == nil {
+		return "", fmt.Errorf("没有容器事实可翻译")
 	}
 
 	ag, err := agent.New(agent.Options{
@@ -52,16 +79,29 @@ func (p *ExportPhase) translateDockerfile(ctx context.Context, st *RunState,
 		ToolMaxChars:   p.cfg.Agent.ToolOutputMaxChar,
 		ParallelTools:  false,
 		Temperature:    floatPtr(0.1),
-		MaxWallClock:   3 * time.Minute,
+		MaxWallClock:   5 * time.Minute,
 		Logger:         st.Log,
 	})
 	if err != nil {
 		return "", fmt.Errorf("创建翻译会话失败: %w", err)
 	}
 
+	user := spec.prompt()
+	if repair != nil {
+		var b strings.Builder
+		b.WriteString(user)
+		fmt.Fprintf(&b, "\n## 上一轮构建失败了（第 %d 轮），请修正\n\n", repair.Attempt)
+		b.WriteString("构建日志摘要：\n```\n")
+		b.WriteString(clipText(repair.Failure, 4000))
+		b.WriteString("\n```\n\n上一次你给出的 Dockerfile：\n```dockerfile\n")
+		b.WriteString(clipText(repair.Previous, 12000))
+		b.WriteString("\n```\n\n请基于上面的失败信息重写 Dockerfile。只输出新的 ```dockerfile 代码块。\n")
+		user = b.String()
+	}
+
 	res, err := ag.Run(ctx, agent.Input{
 		PromptName: prompts.ExportDockerfile,
-		User:       buildTranslateInput(plan, entries),
+		User:       user,
 	})
 	if err != nil {
 		return "", fmt.Errorf("翻译调用失败: %w", err)
@@ -71,63 +111,10 @@ func (p *ExportPhase) translateDockerfile(ctx context.Context, st *RunState,
 	if text == "" {
 		return "", fmt.Errorf("模型输出里没有 Dockerfile 代码块")
 	}
-	if err := validateDockerfile(text, plan); err != nil {
+	if err := validateDockerfile(text, spec); err != nil {
 		return "", fmt.Errorf("模型输出的 Dockerfile 不合规: %w", err)
 	}
 	return text, nil
-}
-
-// buildTranslateInput 把配方与容器上下文拼成给模型看的输入。
-func buildTranslateInput(plan *imagePlan, entries []RecipeEntry) string {
-	var b strings.Builder
-
-	b.WriteString("## 容器\n")
-	fmt.Fprintf(&b, "- 逻辑名：%s\n", plan.Container)
-	fmt.Fprintf(&b, "- 基础镜像：%s\n", plan.Base)
-	if plan.Workdir != "" && plan.Workdir != "/" {
-		fmt.Fprintf(&b, "- 默认工作目录：%s\n", plan.Workdir)
-	} else {
-		b.WriteString("- 工作目录：**不要写 WORKDIR /**（会让基础镜像的入口脚本在错误的 cwd 下运行）\n")
-	}
-	if plan.CmdWorkdir != "" {
-		fmt.Fprintf(&b, "- 启动命令的工作目录：%s\n", plan.CmdWorkdir)
-	}
-	if plan.CmdFromImage {
-		b.WriteString("- 启动命令：**不要写 CMD**，保留基础镜像自带的启动命令（这是数据库/缓存类镜像）。\n")
-	} else if plan.CmdLine != "" {
-		fmt.Fprintf(&b, "- 启动命令：%s\n", plan.CmdLine)
-	}
-	if len(plan.EnvLines) > 0 {
-		b.WriteString("- 需要保留的环境变量（ENV）：\n")
-		for _, e := range plan.EnvLines {
-			fmt.Fprintf(&b, "  %s\n", e)
-		}
-	}
-	b.WriteString("\n## 源码物料（只能 COPY 这些）\n")
-	if len(plan.CopyLines) == 0 {
-		b.WriteString("（无）\n")
-	}
-	for _, l := range plan.CopyLines {
-		fmt.Fprintf(&b, "- %s\n", l)
-	}
-	if len(plan.DerivedDirs) > 0 {
-		b.WriteString("\n注意：下列目录**不要** COPY，它们是依赖/产物，必须由 RUN 安装或生成：\n")
-		for _, d := range plan.DerivedDirs {
-			fmt.Fprintf(&b, "- %s\n", d)
-		}
-	}
-
-	b.WriteString("\n## 构建命令（按执行顺序，kind=build）\n")
-	for i, e := range entries {
-		if !strings.EqualFold(strings.TrimSpace(e.Kind), "build") {
-			continue
-		}
-		fmt.Fprintf(&b, "%d. [%s/%s]\n%s\n\n", i+1, e.Stage, e.Phase, e.Command)
-	}
-
-	b.WriteString("## 要求\n")
-	b.WriteString("请输出一个 ```dockerfile 代码块。记住：依赖必须靠 RUN 安装，绝不能 COPY 依赖目录。\n")
-	return b.String()
 }
 
 // extractDockerfile 从模型输出里取出 Dockerfile 文本。
@@ -135,7 +122,6 @@ func extractDockerfile(s string) string {
 	if m := reFence.FindStringSubmatch(s); len(m) == 2 {
 		return strings.TrimSpace(m[1])
 	}
-	// 没有代码块时，若整段就像 Dockerfile（含 FROM），也接受。
 	trimmed := strings.TrimSpace(s)
 	if strings.HasPrefix(strings.ToUpper(trimmed), "FROM ") {
 		return trimmed
@@ -143,50 +129,51 @@ func extractDockerfile(s string) string {
 	return ""
 }
 
-// validateDockerfile 是模型输出的硬校验：不通过就回退到代码渲染器。
-func validateDockerfile(text string, plan *imagePlan) error {
+// validateDockerfile 是唯一的硬校验：只查结构，不评判翻译质量。
+func validateDockerfile(text string, spec *exportSpec) error {
 	upper := strings.ToUpper(text)
 	if !strings.Contains(upper, "FROM ") {
 		return fmt.Errorf("缺少 FROM")
 	}
-	// 基础镜像自带 CMD 的容器（数据库/缓存）不要求写 CMD。
-	if !plan.CmdFromImage && !strings.Contains(upper, "CMD ") {
-		return fmt.Errorf("缺少 CMD")
-	}
 	if reForbiddenCopy.MatchString(text) {
-		return fmt.Errorf("出现了 COPY 依赖/产物目录（违反核心约束）")
+		return fmt.Errorf("出现了 COPY 依赖/产物目录（必须由 RUN 安装）")
 	}
-	// COPY 的源必须在允许的物料清单里。
+
 	allowed := map[string]bool{}
-	for _, l := range plan.CopyLines {
-		fields := strings.Fields(l)
-		if len(fields) >= 2 {
-			allowed[fields[1]] = true
-		}
+	for _, m := range spec.Materials {
+		allowed[m.CtxPath] = true
 	}
 	for _, line := range strings.Split(text, "\n") {
-		t := strings.TrimSpace(line)
-		if !strings.HasPrefix(strings.ToUpper(t), "COPY ") {
-			continue
-		}
-		fields := strings.Fields(t)
+		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 3 {
 			continue
 		}
+		op := strings.ToUpper(fields[0])
+		if op != "COPY" && op != "ADD" {
+			continue
+		}
 		src := strings.TrimPrefix(fields[1], "./")
-		if !strings.HasPrefix(src, "materials/") {
-			return fmt.Errorf("COPY 源 %q 不在物料清单里", fields[1])
+		if !strings.HasPrefix(src, "materials") {
+			return fmt.Errorf("COPY 源 %q 不在构建上下文允许的物料里", fields[1])
 		}
 		if len(allowed) > 0 && !allowed[fields[1]] {
-			return fmt.Errorf("COPY 源 %q 不是本容器声明的物料", fields[1])
+			return fmt.Errorf("COPY 源 %q 不是本容器声明过的物料", fields[1])
 		}
+	}
+
+	// 有运行阶段命令时，必须给出容器启动方式。
+	if len(spec.Runtime) > 0 && !strings.Contains(upper, "CMD ") && !strings.Contains(upper, "ENTRYPOINT ") {
+		return fmt.Errorf("缺少 CMD/ENTRYPOINT（容器需要有启动方式；若是数据库/缓存镜像，请显式注释说明继承镜像 CMD）")
 	}
 	return nil
 }
 
-// dockerfileFromEntries 是模型不可用时的确定性回退：一条命令一个 RUN。
-func dockerfileFromEntries(plan *imagePlan) string {
-	return renderDockerfile(plan, nil, false)
+// clipText 截断过长文本，保留头尾。
+func clipText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	head := max * 2 / 3
+	tail := max - head
+	return s[:head] + "\n...[truncated]...\n" + s[len(s)-tail:]
 }
-
-var _ = contracts.Stage{}

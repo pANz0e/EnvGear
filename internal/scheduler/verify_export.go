@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -61,69 +60,54 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 	}
 
 	res := st.Export
-	// 官方资产模式没有可构建的 Dockerfile：产物就是官方 compose 本身，
-	// 它已经在真实环境里跑过一次并完成了验收。这里如实跳过，不假装验证。
-	if st.Plan != nil && st.Plan.Guide.Deploy.IsOfficial() {
-		st.Log.Info("官方部署模式：无 Dockerfile 需要验证，交付官方 compose 本身",
-			"compose", st.Plan.Guide.Deploy.ComposeFile)
-		res.Verified = true
-		return nil
-	}
 	project := projectName(st.Task.ID) + "-export"
 	composeFile := res.ComposeFile
-	drop := map[string]map[string]bool{} // 容器 → 被剔除的命令
 
-	tolerant := false
-	for attempt := 1; attempt <= maxExportRepairs+2; attempt++ {
+	// 构建失败时**不猜是哪条命令的问题**，而是把失败日志和上一版 Dockerfile
+	// 一起交还给模型，让它自己决定怎么改。调度器只负责重跑与判定。
+	var repair *repairContext
+	for attempt := 1; attempt <= maxExportRepairs; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		// 重建 Dockerfile（带已剔除集合 / 容错标记）。
-		for _, plan := range res.Plans {
-			dir := filepath.Join(res.Dir, safeName(plan.Container))
-			if err := writeText(filepath.Join(dir, "Dockerfile"),
-				renderDockerfile(plan, drop[plan.Container], tolerant)); err != nil {
-				return err
-			}
-		}
-
-		st.Log.Info("构建并启动导出产物", "attempt", attempt, "tolerant", tolerant, "compose", composeFile)
+		st.Log.Info("构建并启动导出产物", "attempt", attempt, "compose", composeFile)
 		out, err := st.Control.BuildAndUp(ctx, project, composeFile)
 		res.BuildLog = out
-		buildLogGlobal = out
 		_ = writeText(filepath.Join(res.Dir, "verify", "build.log"), out)
 		if err != nil {
 			res.Started = false
-			cmd, containerName, found := findFailingRun(out, res.Plans)
+			res.Failure = fmt.Sprintf("导出产物构建失败（第 %d 轮）：%s", attempt, exportFailureSummary(out))
+			if attempt >= maxExportRepairs {
+				break
+			}
+			st.Log.Warn("导出产物构建失败，请模型修正后重试",
+				"attempt", attempt, "reason", oneLine(exportFailureSummary(out), 200))
 
-			// 逐个剔除在「上下文很大」时非常贵（medusa 每轮 20 分钟以上），
-			// 所以剔除预算用完后切到**容错重建**：一次把所有失败的构建命令
-			// 都当成可忽略，先把镜像做出来，再由验收判断它到底能不能用。
-			if tolerant {
-				res.Failure = fmt.Sprintf("容错重建仍然失败：%s", exportFailureSummary(out))
-				_ = writeExportReadme(res.Dir, st, res)
-				return fmt.Errorf("导出验证失败：%s", res.Failure)
+			repair = &repairContext{Attempt: attempt, Failure: out}
+			fixed := 0
+			for _, spec := range res.Plans {
+				dir := filepath.Join(res.Dir, safeName(spec.Container))
+				prev, _ := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+				if len(prev) > 0 {
+					repair.Previous = string(prev)
+				}
+				text, terr := newTranslator(p.cfg, p.resolved, p.prompts).translate(ctx, st, spec, repair)
+				if terr != nil {
+					st.Log.Warn("模型修正失败，保留原 Dockerfile", "container", spec.Container, "err", terr)
+					continue
+				}
+				if werr := writeText(filepath.Join(dir, "Dockerfile"), text); werr != nil {
+					return werr
+				}
+				fixed++
 			}
-			if !found || attempt >= maxExportRepairs {
-				tolerant = true
-				res.Tolerant = true
-				st.Log.Warn("逐个剔除代价过高，改为容错重建：构建命令失败不再中断镜像构建",
-					"attempt", attempt)
-				continue
+			if fixed == 0 {
+				break
 			}
-			if drop[containerName] == nil {
-				drop[containerName] = map[string]bool{}
-			}
-			drop[containerName][cmd] = true
-			if plan := planOf(res.Plans, containerName); plan != nil {
-				plan.Dropped = append(plan.Dropped, cmd)
-			}
-			st.Log.Warn("剔除构建期无法复现的命令后重建",
-				"container", containerName, "command", oneLine(cmd, 160))
 			continue
 		}
-
+		res.Failure = ""
 		res.Started = true
 		if !p.waitExportedRunning(ctx, st, res) {
 			res.Failure = "导出产物启动后容器未保持运行（很可能是 CMD 不对）"
@@ -263,94 +247,6 @@ func exportContainerName(st *RunState, logical string) string {
 //	 > [app  7/12] RUN set +e ...
 var reBuildStep = regexp.MustCompile(`(?m)^\s*(?:#\d+\s+|>\s*)?\[([^\]]+)\]\s+RUN\s+(.+)$`)
 
-// findFailingRun 从 docker 构建输出里定位失败的那条 RUN。
-//
-// 返回（命令文本, 容器名, 是否找到）。分三层尝试，越往后越宽松：
-//
-//  1. 严格：buildkit 的 `#N [stage x/y] RUN <cmd>` 行，取最后一条；
-//  2. 失败摘要：`process "sh -lc <script>" did not complete successfully`
-//     —— 多行/heredoc 命令走 exec 形式时，只有这条消息带脚本本体；
-//  3. 兜底：日志里任何一条 `RUN ...` 行。
-//
-// 早先的版本在第 1 层没匹配到就直接返回失败，导致 heredoc 类命令永远无法被定位，
-// 修复循环空转到上限（实测踩过）。
-func findFailingRun(buildLog string, plans []*imagePlan) (string, string, bool) {
-	buildLogGlobal = buildLog
-
-	// 第 1 层：严格的 buildkit 步骤行。
-	if matches := reBuildStep.FindAllStringSubmatch(buildLog, -1); len(matches) > 0 {
-		last := matches[len(matches)-1]
-		stageField := strings.TrimSpace(last[1])
-		cmd := strings.TrimSpace(last[2])
-		containerName := stageField
-		if i := strings.IndexByte(stageField, ' '); i > 0 {
-			containerName = stageField[:i]
-		}
-		if c, name, ok := matchRunCommand(cmd, containerName, plans, false); ok {
-			return c, name, true
-		}
-	}
-
-	// 第 2 层：失败摘要里的脚本本体。
-	if m := reProcessScript.FindStringSubmatch(buildLog); len(m) == 2 {
-		script := strings.ReplaceAll(m[1], `\n`, "\n")
-		if c, name, ok := matchRunCommand(script, "", plans, false); ok {
-			return c, name, true
-		}
-	}
-
-	// 第 3 层：任何一条 RUN 行，从后往前找。
-	lines := reAnyRunLine.FindAllStringSubmatch(buildLog, -1)
-	for i := len(lines) - 1; i >= 0; i-- {
-		if c, name, ok := matchRunCommand(strings.TrimSpace(lines[i][1]), "", plans, false); ok {
-			return c, name, true
-		}
-	}
-	return "", "", false
-}
-
-// matchRunCommand 用规范化后的前缀匹配，把 docker 回显的命令对回配方里的原始命令。
-func matchRunCommand(cmd, containerName string, plans []*imagePlan, allowFallback bool) (string, string, bool) {
-	want := normalizeCommand(cmd)
-	if want == "" {
-		return "", "", false
-	}
-
-	// 先在同一容器里找，再退化为全局找。
-	for _, pass := range []bool{true, false} {
-		for _, plan := range plans {
-			if pass && plan.Container != containerName {
-				continue
-			}
-			for _, c := range plan.RunLines {
-				got := normalizeCommand(c)
-				if got == want || strings.HasPrefix(got, want) || strings.HasPrefix(want, got) {
-					return c, plan.Container, true
-				}
-			}
-		}
-	}
-
-	// 兜底一：docker 的报错摘要里直接带脚本，最可靠。
-	// 形如：process "sh -lc <script>" did not complete successfully
-	if allowFallback {
-		if m := reProcessScript.FindStringSubmatch(buildLogGlobal); len(m) == 2 {
-			script := strings.ReplaceAll(m[1], `\n`, "\n")
-			if c, name, ok := matchRunCommand(script, containerName, plans, false); ok {
-				return c, name, true
-			}
-		}
-		// 兜底二：扫所有 RUN 行（含 `[stage n/m]` 前缀形式），取最后一条能对上的。
-		lines := reAnyRunLine.FindAllStringSubmatch(buildLogGlobal, -1)
-		for i := len(lines) - 1; i >= 0; i-- {
-			if c, name, ok := matchRunCommand(strings.TrimSpace(lines[i][1]), containerName, plans, false); ok {
-				return c, name, true
-			}
-		}
-	}
-	return "", "", false
-}
-
 // reAnyRunLine 兜底匹配：日志里任何一条 RUN 行（可能带 `[stage x/y]` 前缀）。
 var reAnyRunLine = regexp.MustCompile("(?m)^\\s*(?:#\\d+\\s+|>\\s*)?(?:\\[[^\\]]*\\]\\s*)?RUN\\s+(.+)$")
 
@@ -359,24 +255,6 @@ var reProcessScript = regexp.MustCompile(`(?s)process "sh -lc (.*?)" did not com
 
 // buildLogGlobal 仅用于兜底匹配时访问原始日志。
 var buildLogGlobal string
-
-// normalizeCommand 把命令规范成可比较的形式。
-//
-// 需要处理两种 docker 回显：
-//   - 反斜杠续行的命令会被拼成一行；
-//   - exec 形式（多行/heredoc 命令走 JSON 形式），回显是 ["sh","-lc","..."]。
-func normalizeCommand(s string) string {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "[") {
-		var argv []string
-		if err := json.Unmarshal([]byte(s), &argv); err == nil && len(argv) > 0 {
-			s = argv[len(argv)-1]
-		}
-	}
-	s = strings.ReplaceAll(s, "\\\n", " ")
-	s = strings.ReplaceAll(s, "\\", " ")
-	return strings.Join(strings.Fields(s), " ")
-}
 
 // exportFailureSummary 从构建日志里挑出真正说明问题的那几行。
 //
@@ -402,15 +280,6 @@ func exportFailureSummary(buildLog string) string {
 		lines = lines[len(lines)-12:]
 	}
 	return clipExport(strings.Join(lines, "\n"), 1500)
-}
-
-func planOf(plans []*imagePlan, container string) *imagePlan {
-	for _, p := range plans {
-		if p.Container == container {
-			return p
-		}
-	}
-	return nil
 }
 
 func clipExport(s string, n int) string {

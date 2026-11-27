@@ -558,11 +558,8 @@ func WriteReport(st *RunState) error {
 			b.WriteString(fmt.Sprintf("- 目录：`%s`\n", ex.Dir))
 			b.WriteString(fmt.Sprintf("- compose：`%s`\n", ex.ComposeFile))
 			for _, p := range ex.Plans {
-				b.WriteString(fmt.Sprintf("- **%s**：RUN %d / ENV %d / COPY %d，CMD `%s`\n",
-					p.Container, len(p.RunLines), len(p.EnvLines), len(p.CopyLines), orDash(p.CmdLine)))
-				for _, d := range p.Dropped {
-					b.WriteString(fmt.Sprintf("  - 已剔除（构建期无法复现）：`%s`\n", oneLine(d, 160)))
-				}
+				b.WriteString(fmt.Sprintf("- **%s**：构建命令 %d 条 / 运行阶段命令 %d 条 / 物料 %d 份\n",
+					p.Container, len(p.Build), len(p.Runtime), len(p.Materials)))
 			}
 			b.WriteString(fmt.Sprintf("- 导出验证：构建 %v，启动 %v，验收通过 %v\n",
 				ex.BuildLog != "", ex.Started, ex.Verified))

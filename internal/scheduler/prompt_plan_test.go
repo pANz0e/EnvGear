@@ -89,32 +89,6 @@ func TestRecipeWithoutKindStaysEmpty(t *testing.T) {
 // 导出的 kind 决策
 // -----------------------------------------------------------------------------
 
-func TestPlanImageUsesDeclaredKind(t *testing.T) {
-	c := contracts.Container{Name: "app", Image: "node:22-bookworm"}
-	entries := []RecipeEntry{
-		// 标了 build：即使字面上像探测（纯 ls），也必须保留。
-		{Seq: 1, Container: "app", Stage: "v1", Phase: "build", Kind: "build",
-			Command: "ls -la /src"},
-		// 标了 probe：即使字面上像构建（写文件），也必须丢弃。
-		{Seq: 2, Container: "app", Stage: "v1", Phase: "build", Kind: "probe",
-			Command: "echo x > /tmp/f"},
-		// 没标：走启发式（mkdir 是构建）。
-		{Seq: 3, Container: "app", Stage: "v2", Phase: "build",
-			Command: "mkdir -p /work"},
-	}
-	p := planImage(c, nil, entries, nil, nil)
-
-	if len(p.RunLines) != 2 {
-		t.Fatalf("应保留 2 条构建命令，实际 %v", p.RunLines)
-	}
-	if p.RunLines[0] != "ls -la /src" || p.RunLines[1] != "mkdir -p /work" {
-		t.Errorf("RUN 内容不对: %v", p.RunLines)
-	}
-	if p.ProbeSkipped != 1 {
-		t.Errorf("应统计到 1 条被丢弃的 probe 命令，实际 %d", p.ProbeSkipped)
-	}
-}
-
 // -----------------------------------------------------------------------------
 // 计划落盘与备份
 // -----------------------------------------------------------------------------
