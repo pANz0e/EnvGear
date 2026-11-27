@@ -34,8 +34,14 @@ func main() {
 		os.Exit(2)
 	}
 	switch os.Args[1] {
-	case "plan":
+	case "run", "plan":
+		// run 是主入口（一条命令跑完整流水线）；plan 保留为同义名。
 		if err := runPlan(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
+			os.Exit(1)
+		}
+	case "resume":
+		if err := runResume(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "\n错误: %v\n", err)
 			os.Exit(1)
 		}
@@ -62,11 +68,13 @@ func usage() {
 	fmt.Fprint(os.Stderr, `EnvGear —— 环境构建多智能体系统
 
 用法:
-  envgear plan   --task "任务描述" [选项]
-  envgear plan   --task-file task.txt [选项]
+  envgear run    --task "任务描述" [选项]      ← 主入口：一条命令从规划跑到交付
+  envgear run    --task-file task.txt [选项]
+  envgear resume --run runs/<id> [选项]        ← 从中断处继续
+  envgear reexport --run runs/<id> [--phases ...]  ← 仅重跑导出相关阶段
   envgear doctor [选项]
 
-plan 选项:
+run（= plan，同义名）选项:
   --task string          任务的自然语言描述
   --task-file string     从文件读取任务描述
   --id string            任务标识（默认按时间生成）
@@ -81,12 +89,21 @@ plan 选项:
   --require-runtime      容器运行时缺失时视为硬失败
   --log-level string     debug | info | warn | error（默认 info）
 
+流水线依次执行：planner → prepare → execute → verify → export → verify-export。
+中途 Ctrl+C / kill 时现场会保留在 runs/<id>/（plan.json、recipe.jsonl、
+state.json、worker 会话、evidence/），用 envgear resume --run runs/<id> 继续。
+
+resume 选项:
+  --run string           任务产出目录
+  --config / --prompts / --provider / --model / --api-key / --log-level
+
 doctor 选项:
   --config / --prompts / --require-runtime / --provider
 
 示例:
-  envgear plan --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
-  envgear plan --task "把 https://github.com/xxx/yyy 跑起来" --out runs
+  envgear run --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
+  envgear run --task-file task.txt --id my-task
+  envgear resume --run runs/my-task
   envgear doctor
 
 密钥通过环境变量提供，例如:
@@ -280,6 +297,61 @@ func runReexport(args []string) error {
 		if st.Export.Failure != "" {
 			fmt.Fprintf(os.Stderr, "失败原因: %s\n", st.Export.Failure)
 		}
+	}
+	return nil
+}
+
+// runResume 从任务产出目录恢复并继续跑完剩下的阶段。
+//
+// 适用场景：上一次被 Ctrl+C / kill / 崩溃打断。状态在 <dir>/state.json 里，
+// 已通过的里程碑会被自动跳过，所以它其实是「从断点继续」而不是「从头再来」。
+func runResume(args []string) error {
+	fs := flag.NewFlagSet("resume", flag.ExitOnError)
+	var c commonFlags
+	addCommonFlags(fs, &c)
+	runDir := fs.String("run", "", "要续跑的任务产出目录（runs/<id>）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *runDir == "" {
+		return fmt.Errorf("必须指定 --run <产出目录>")
+	}
+
+	cfg, err := config.Load(c.configPath)
+	if err != nil {
+		return err
+	}
+	resolved, err := cfg.Resolve("planner", c.provider, c.model, c.apiKey)
+	if err != nil {
+		return fmt.Errorf("解析配置失败: %w", err)
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr,
+		&slog.HandlerOptions{Level: parseLevel(c.logLevel)}))
+	pro := prompts.New(c.promptsDir)
+
+	sch := scheduler.New(scheduler.Options{
+		Config:   cfg,
+		Resolved: resolved,
+		Prompts:  pro,
+		Logger:   logger,
+		OutDir:   *runDir,
+	})
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	st, err := sch.Resume(ctx, *runDir)
+	if err != nil {
+		if st != nil {
+			fmt.Fprintf(os.Stderr, "\n现场已保留: %s\n", st.OutDir)
+			fmt.Fprintf(os.Stderr, "再次续跑: envgear resume --run %s\n", st.OutDir)
+		}
+		return err
+	}
+	if st.Acceptance != nil {
+		fmt.Fprintf(os.Stderr, "\n验收状态: %s（%s）\n", st.Acceptance.State, st.Acceptance.Reason)
+	}
+	if st.Export != nil {
+		fmt.Fprintf(os.Stderr, "导出目录: %s\n验证通过: %v\n", st.Export.Dir, st.Export.Verified)
 	}
 	return nil
 }

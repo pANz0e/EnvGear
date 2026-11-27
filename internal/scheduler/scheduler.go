@@ -299,12 +299,18 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	for _, st := range s.phases {
 		stageStart := time.Now()
 		logger.Info("进入阶段", "stage", st.Name())
+		// 进阶段前先把「走到哪了」落盘：硬杀（kill -9）也能留下上一阶段的完整进度。
+		SaveRunState(state, st.Name())
 		if err := st.Run(ctx, state); err != nil {
 			logger.Error("阶段失败", "stage", st.Name(), "err", err)
+			SaveRunState(state, st.Name()+"(failed)")
 			_ = WriteReport(state)
 			s.cleanupContainer(ctx, state, logger)
+			logger.Info("现场已保留，可用 resume 续跑",
+				"dir", state.OutDir, "hint", fmt.Sprintf("envgear resume --run %s", state.OutDir))
 			return state, fmt.Errorf("阶段 %s 失败: %w", st.Name(), err)
 		}
+		SaveRunState(state, st.Name()+"(done)")
 		logger.Info("阶段完成", "stage", st.Name(), "耗时", time.Since(stageStart).Round(time.Millisecond))
 	}
 	logger.Info("流水线结束", "总耗时", time.Since(start).Round(time.Millisecond))

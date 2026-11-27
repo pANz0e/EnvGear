@@ -11,8 +11,9 @@
 - 任务标识：`{{.TaskID}}`
 - 用户原话：{{.RawInput}}
 - 源码状态：`{{.SourceMode}}`（`provided_source` = 用户已提供源码；`need_fetch` = 需要你去取；`unknown` = 什么都没给）
-- 源码/工作目录：`{{.SourceDir}}`
-- 物料暂存区：`{{.StagingDir}}`
+- 工作目录：`{{.WorkspaceDir}}`（源码放 `src/`、PoC 放 `poc/`）
+- 源码暂存区：`{{.StagingDir}}`
+- PoC 目录：`{{.PocDir}}`
 - 允许自主假设：`{{.AllowAutofill}}`
 - 里程碑数上限：`{{.MaxStages}}`
 
@@ -187,7 +188,7 @@
 
 - 一条 `mounts` = 「哪份物料、放进谁、放到哪个路径」。同一份物料给多个容器用就写多条。
 - `local_path` 必须是**宿主机上真实存在的绝对路径**：
-  - 用户提供的源码 → `origin: "user"`，`local_path` 用 `{{.SourceDir}}` 的原值；
+  - 用户提供的源码 → `origin: "user"`，`local_path` 用用户给的那个真实绝对路径；
   - 规划期取到的制品 → `origin: "fetched"`，`local_path` 用 `download` / `git_clone` 返回的**原样路径**，
     `sha256` 填工具返回的**实测值**。
 - `to` 是**容器内目标路径**（如 `/src`），必须绝对路径。
@@ -198,19 +199,24 @@
 复制之后它就是容器文件系统里的一份普通文件：
 
 - **可写**：可以直接在里面 `npm install` / `yarn install` / `make` / 改配置——
-  这是推荐做法，依赖和产物跟着物料待在同一个目录里，导出时能被整份捕获。
+  这是推荐做法：依赖和产物待在源码旁边，命令里的路径最直观，导出翻译也最不容易出错。
 - **改坏也没关系**：重试会回滚到快照，容器重建会重新复制一份；
   宿主机上的 `local_path` 永远不受影响（它是被复制的源，不是被挂载的目标）。
 - 因此**不要**再为了「能不能写」纠结 `readonly` 字段：它不影响容器内权限，
   只是给审计用的元数据。
 
-### 构建尽量落在物料目录里（影响最终能不能导出成 Dockerfile）
+### 构建尽量落在物料目录里（影响导出物好不好翻译）
 
-系统最后的产物是「从构建配方翻译出来的 Dockerfile」。翻译靠重放命令，
-而构建上下文里**只有物料目录会被整份带走**（外加系统从运行现场捕获的派生目录）。
+系统最后的产物是「从构建配方翻译出来的 Dockerfile」：模型重放你在阶段里跑过的那批 `build` 命令。
 
-所以：**需要安装依赖/编译的 stage，尽量直接在物料目录里做**（例如 `cd /src && yarn install`）。
-放在物料目录之外也能跑，但那些内容要靠「派生目录捕获」补齐，多一层不确定性。
+导出时**只会 COPY 源码物料**；依赖与产物（`node_modules` / `vendor` / `dist` / 编译产物…）
+**一律不会被复制**，必须由 Dockerfile 里的 `RUN` 重新生成。也就是说：
+
+- 容器里已经装好的依赖，不等于导出镜像里会有——它一定会被重新安装一遍；
+- 因此**需要安装依赖/编译的 stage，直接在物料目录里做**（`cd /src && yarn install`）最省事：
+  路径明确、命令自包含，模型翻译时不需要猜目录从哪来。
+
+放在物料目录之外也能跑，但要靠命令自己把目录建出来并复制源码，翻译时更容易出错。
 
 ## 里程碑（stages）
 
@@ -317,16 +323,7 @@
       }
     },
     "deploy": {
-      "mode": "official",
-      "compose_file": "src/<仓库目录>/docker-compose.yml",
-      "env_file": ".env",
-      "services": [
-        {"service": "web", "as": "app", "port": 8008,
-         "ready_cmd": "wget -q -O - http://127.0.0.1:8008/ >/dev/null"}
-      ],
-      "test_cmd": "<仓库自带的最小测试命令>",
-      "test_run_in": "app",
-      "test_timeout_sec": 900
+      "mode": "synthesized"
     },
     "containers": [
       {"name": "app", "image": "debian:11", "role": "service",
@@ -381,6 +378,10 @@
 ```
 
 并把 `acceptance` 换成 `kind: "script"` 或 `"health"`。
+
+若命中了项目自带的 docker 资产，`deploy` 要换成「官方部署资产优先」一节里的完整块
+（`mode: official` + `compose_file` + `services` + 可选 `test_cmd`），并把 `stages` 置空。
+`deploy.mode` 缺省是 `synthesized`，别写错。
 
 `expect` 支持三种断言：`exit_code`（整数）、`stdout_matches`（RE2 正则）、`stdout_equals`（精确匹配）。
 另有 `not_triggered`（布尔，仅用于差分验证）。**没有 `file_exists`。**

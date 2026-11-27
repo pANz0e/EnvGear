@@ -337,6 +337,7 @@ func (e *ExecutePhase) runStage(ctx context.Context, st *RunState, graph *contra
 		if ok {
 			st.Log.Info("前置检查已满足，跳过该里程碑", "stage", id)
 			graph.MarkSkipped(id)
+			SaveRunState(st, "execute")
 			return w, nil
 		}
 	}
@@ -409,6 +410,7 @@ func (e *ExecutePhase) runStage(ctx context.Context, st *RunState, graph *contra
 		if passed {
 			tag := e.snapshot(ctx, st, target, id)
 			graph.MarkPassed(id, tag, probes)
+			SaveRunState(st, "execute")
 			st.recordRecipe(target, node.Stage, attempt, res.Run.ToolRecords)
 			st.Log.Info("里程碑通过", "stage", id, "attempt", attempt, "snapshot", tag)
 			return cur, nil
@@ -543,6 +545,7 @@ func (e *ExecutePhase) rollbackTo(ctx context.Context, st *RunState, target, tag
 func (e *ExecutePhase) failStage(st *RunState, graph *contracts.StageGraph, id, report string,
 	probes []contracts.ProbeResult) {
 	graph.MarkFailed(id, report, probes)
+	SaveRunState(st, "execute")
 	blocked := graph.Block(id)
 	st.Log.Error("里程碑失败，已阻塞下游", "stage", id, "blocked", blocked)
 }
