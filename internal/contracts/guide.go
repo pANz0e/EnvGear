@@ -59,12 +59,60 @@ type ReconSummary struct {
 type Guide struct {
 	Version    string      `json:"version" yaml:"version"`
 	Task       Task        `json:"task" yaml:"task"`
+	Deploy     Deploy      `json:"deploy" yaml:"deploy"`
 	Containers []Container `json:"containers" yaml:"containers"`
 	Mounts     []Mount     `json:"mounts" yaml:"mounts"`
 	Network    Network     `json:"network" yaml:"network"`
 	Stages     []Stage     `json:"stages" yaml:"stages"`
 	Acceptance Acceptance  `json:"acceptance" yaml:"acceptance"`
 	Budget     Budget      `json:"budget" yaml:"budget"`
+}
+
+// 部署模式。
+const (
+	// DeployOfficial 表示直接使用项目自带的 docker 资产（compose / Dockerfile），
+	// 内核只负责把它们拉起来、做冒烟与测试验收，**不派发 worker**。
+	DeployOfficial = "official"
+	// DeploySynth 表示由规划器设计容器拓扑，worker 一个个里程碑把环境搭出来。
+	DeploySynth = "synthesized"
+)
+
+// Deploy 描述「怎么把项目部署起来」。
+//
+// official 模式的产出就是官方文件本身，可信度远高于我们翻译出来的 Dockerfile；
+// 因此它是一条独立路径：跳过 worker，直接进验证器。
+type Deploy struct {
+	// Mode 取 official 或 synthesized（空视为 synthesized）。
+	Mode string `json:"mode,omitempty" yaml:"mode,omitempty"`
+	// ComposeFile 是官方 compose 文件在**工作目录内的相对路径**。
+	ComposeFile string `json:"compose_file,omitempty" yaml:"compose_file,omitempty"`
+	// EnvFile 是官方 compose 依赖的 env 文件（如 .env.example 复制成 .env）。
+	EnvFile string `json:"env_file,omitempty" yaml:"env_file,omitempty"`
+	// Services 把 compose 服务映射到我们的逻辑容器名与就绪探针。
+	Services []DeployService `json:"services,omitempty" yaml:"services,omitempty"`
+	// TestCmd 是仓库自带的测试命令（L2 验收）。空表示没有可用测试。
+	TestCmd string `json:"test_cmd,omitempty" yaml:"test_cmd,omitempty"`
+	// TestRunIn 是跑测试的容器逻辑名。
+	TestRunIn string `json:"test_run_in,omitempty" yaml:"test_run_in,omitempty"`
+	// TestTimeoutSec 是测试命令的超时，默认 900。
+	TestTimeoutSec int `json:"test_timeout_sec,omitempty" yaml:"test_timeout_sec,omitempty"`
+}
+
+// DeployService 是官方 compose 服务与逻辑容器名的映射。
+type DeployService struct {
+	// Service 是 compose 文件里的服务名。
+	Service string `json:"service" yaml:"service"`
+	// As 是我们的逻辑容器名（acceptance.run_in 与探针都用它）。
+	As string `json:"as" yaml:"as"`
+	// Port 是该服务的容器内端口，仅用于日志与提示。
+	Port int `json:"port,omitempty" yaml:"port,omitempty"`
+	// Ready 是容器内可执行的就绪探针；为空时只看容器在跑。
+	Ready string `json:"ready_cmd,omitempty" yaml:"ready_cmd,omitempty"`
+}
+
+// IsOfficial 判断是否走官方部署资产路径。
+func (d Deploy) IsOfficial() bool {
+	return strings.EqualFold(strings.TrimSpace(d.Mode), DeployOfficial)
 }
 
 // Task 描述这次任务是什么。两类任务用互斥子块，字段不会互相污染。

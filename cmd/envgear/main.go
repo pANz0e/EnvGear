@@ -70,7 +70,6 @@ plan 选项:
   --task string          任务的自然语言描述
   --task-file string     从文件读取任务描述
   --id string            任务标识（默认按时间生成）
-  --source string        已提供的源码目录（给出后规划器会直接读它）
   --allow-autofill bool  缺失信息时是否允许自动假设（默认 true）
   --config string        运行侧配置路径（默认 configs/llm.yaml）
   --prompts string       提示词目录（存在则覆盖内嵌提示词，默认 prompts）
@@ -125,7 +124,6 @@ func runPlan(args []string) error {
 	taskText := fs.String("task", "", "任务描述")
 	taskFile := fs.String("task-file", "", "从文件读取任务描述")
 	taskID := fs.String("id", "", "任务标识")
-	source := fs.String("source", "", "已提供的源码目录")
 	allowAutofill := fs.Bool("allow-autofill", true, "缺失信息时允许自动假设")
 	outDir := fs.String("out", "", "产出目录")
 	planFile := fs.String("plan", "", "直接加载已有计划文件，跳过规划（便于反复调执行阶段）")
@@ -145,17 +143,6 @@ func runPlan(args []string) error {
 	}
 	if raw == "" {
 		return fmt.Errorf("必须提供 --task 或 --task-file")
-	}
-
-	if *source != "" {
-		abs, err := filepath.Abs(*source)
-		if err != nil {
-			return fmt.Errorf("源码目录解析失败: %w", err)
-		}
-		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
-			return fmt.Errorf("源码目录不存在或不是目录: %s", abs)
-		}
-		*source = abs
 	}
 
 	id := *taskID
@@ -218,7 +205,6 @@ func runPlan(args []string) error {
 	task := &scheduler.Task{
 		ID:            id,
 		RawInput:      raw,
-		SourceDir:     *source,
 		AllowAutofill: *allowAutofill,
 	}
 	start := time.Now()

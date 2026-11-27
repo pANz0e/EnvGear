@@ -413,6 +413,15 @@ func (c *ControlPlane) Snapshot(ctx context.Context, containerName, tag string) 
 	return nil
 }
 
+// HealthStatus 返回容器的健康状态；没有配置 healthcheck 时返回空串。
+func (c *ControlPlane) HealthStatus(ctx context.Context, name string) string {
+	out, err := run(ctx, c.bin(), "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{end}}", name)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // ImageExists 判断本地是否已有某个镜像。
 func (c *ControlPlane) ImageExists(ctx context.Context, image string) bool {
 	if image == "" {
@@ -480,6 +489,51 @@ func (c *ControlPlane) Rollback(ctx context.Context, topo Topology, service, ima
 		return fmt.Errorf("回滚后容器 %s 未运行，且用原镜像恢复失败: %w", name, rerr)
 	}
 	return fmt.Errorf("回滚后容器 %s 未运行，已用原镜像恢复", name)
+}
+
+// lastLines 取文本末尾若干行，用于把 compose 的报错摘要带出来。
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) <= n {
+		return strings.Join(lines, "\n")
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
+}
+
+// UpFiles 用显式的 compose 文件列表启动一套服务（官方 docker 资产模式用）。
+//
+// 官方 compose 不在我们的产出目录里，文件由调用方给出；
+// override 文件负责把 container_name 钉成我们的命名，否则探针无法寻址。
+func (c *ControlPlane) UpFiles(ctx context.Context, project string, files []string) error {
+	if len(files) == 0 {
+		return fmt.Errorf("没有可用的 compose 文件")
+	}
+	args := []string{"compose", "-p", project}
+	for _, f := range files {
+		args = append(args, "-f", f)
+	}
+	args = append(args, "up", "-d", "--build", "--remove-orphans")
+	out, err := run(ctx, c.bin(), args...)
+	if err != nil {
+		return fmt.Errorf("docker compose up（官方资产）失败: %w\n%s", err, lastLines(out, 30))
+	}
+	return nil
+}
+
+// DownFiles 用显式的 compose 文件列表回收容器。
+func (c *ControlPlane) DownFiles(ctx context.Context, project string, files []string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	args := []string{"compose", "-p", project}
+	for _, f := range files {
+		args = append(args, "-f", f)
+	}
+	args = append(args, "down", "--volumes", "--remove-orphans")
+	if _, err := run(ctx, c.bin(), args...); err != nil {
+		return fmt.Errorf("docker compose down（官方资产）失败: %w", err)
+	}
+	return nil
 }
 
 // Down 停止并删除本次任务的全部容器与网络。

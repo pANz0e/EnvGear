@@ -20,9 +20,13 @@ import (
 
 // Request 是一次规划请求。
 type Request struct {
-	TaskID        string
-	RawInput      string
-	SourceDir     string // 用户已提供的源码目录；为空表示未提供
+	TaskID   string
+	RawInput string
+	// WorkspaceDir 是任务工作目录：规划器把源码/POC 放在这里，
+	// 官方 compose 的相对路径也以它为基准。
+	WorkspaceDir string
+	// PocDir 是 PoC 存放目录（工作目录下的 poc/）。
+	PocDir        string
 	StagingDir    string
 	AllowAutofill bool
 	MaxStages     int
@@ -77,9 +81,7 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	sourceMode := "unknown"
-	if req.SourceDir != "" {
-		sourceMode = "provided_source"
-	} else if looksLikeSourceRef(req.RawInput) {
+	if looksLikeSourceRef(req.RawInput) {
 		sourceMode = "need_fetch"
 	}
 
@@ -87,8 +89,9 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 		"TaskID":        req.TaskID,
 		"RawInput":      req.RawInput,
 		"SourceMode":    sourceMode,
-		"SourceDir":     req.SourceDir,
+		"WorkspaceDir":  req.WorkspaceDir,
 		"StagingDir":    req.StagingDir,
+		"PocDir":        req.PocDir,
 		"AllowAutofill": strconv.FormatBool(req.AllowAutofill),
 		"MaxStages":     strconv.Itoa(req.MaxStages),
 	}
@@ -181,12 +184,15 @@ func buildUserMessage(req Request) string {
 	b.WriteString("## 任务\n")
 	b.WriteString(req.RawInput)
 	b.WriteString("\n")
-	if req.SourceDir != "" {
-		b.WriteString("\n## 已提供的源码\n")
-		b.WriteString("源码已经在以下目录，先用 fs_list / fs_grep / fs_read 阅读它，不要再去下载：\n")
-		b.WriteString(req.SourceDir)
-		b.WriteString("\n")
-	}
+	b.WriteString("\n## 工作目录\n")
+	b.WriteString("本次任务的工作目录是：\n")
+	b.WriteString(req.WorkspaceDir)
+	b.WriteString("\n\n")
+	b.WriteString("- 源码放进 `src/`（即上面的暂存区），PoC 放进 `poc/`。\n")
+	b.WriteString("- 用户可能在任务描述里**直接用自然语言给出源码或 PoC 的位置**（例如「源码在 D:\\\\proj」）。\n")
+	b.WriteString("  你必须自己解析出那个路径、用 `fs_list` 确认它真的存在，然后把它写进 `mounts[].local_path`。\n")
+	b.WriteString("- 如果路径在你的工作目录之外，仍然可以**只读**访问，直接用绝对路径即可。\n")
+	b.WriteString("\n")
 	b.WriteString("\n## 提醒\n")
 	if req.AllowAutofill {
 		b.WriteString("- 缺失信息请自行做合理假设，并写进 assumptions，不要停下来问我。\n")

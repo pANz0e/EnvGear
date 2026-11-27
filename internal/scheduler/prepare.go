@@ -3,13 +3,17 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"envgear/internal/container"
 	"envgear/internal/contracts"
 	"envgear/internal/exec"
+
+	"gopkg.in/yaml.v3"
 )
 
 // PreparePhase 是拓扑准备阶段：把计划里的容器与网络真正跑起来。
@@ -32,6 +36,9 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 	}
 
 	g := &st.Plan.Guide
+	if g.Deploy.IsOfficial() {
+		return p.prepareOfficial(ctx, st, g)
+	}
 	topo, err := BuildTopology(st.Plan, st.Task.ID)
 	if err != nil {
 		return err
@@ -41,7 +48,7 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 	}
 	st.Topology = &topo
 
-	cp := container.NewControlPlane(st.OutDir)
+	cp := newControlPlane(st)
 	if err := cp.Available(ctx); err != nil {
 		return err
 	}
@@ -262,6 +269,326 @@ func roundMem(v int64) int64 {
 		return minMem
 	}
 	return v / (1 << 20) * (1 << 20)
+}
+
+// intPtr 便于构造 Expect.ExitCode。
+func intPtr(v int) *int { return &v }
+
+// newControlPlane 创建控制面。
+//
+// 统一入口：所有创建 ControlPlane 的地方都走它，避免某条路径漏配代理
+// 导致「这条路上镜像拉不下来」这种难查的问题。
+func newControlPlane(st *RunState) *container.ControlPlane {
+	return container.NewControlPlane(st.OutDir)
+}
+
+// prepareOfficial 用项目自带的 docker 资产把环境拉起来。
+//
+// 这条路径**不派发 worker**：官方 compose/Dockerfile 就是部署方案本身，
+// 我们要做的只有三件事——把文件就位、把容器名钉死、等它就绪。
+//
+// 为什么必须钉 container_name：官方 compose 默认把容器命名成
+// `<project>-<service>-1`，而我们的探针/验收按逻辑名寻址；生成一份 override
+// 把 container_name 改成我们的命名，是唯一稳定可靠的做法。
+func (p *PreparePhase) prepareOfficial(ctx context.Context, st *RunState, g *contracts.Guide) error {
+	d := &g.Deploy
+
+	cp := newControlPlane(st)
+	if err := cp.Available(ctx); err != nil {
+		return err
+	}
+	st.Control = cp
+
+	composePath, err := resolveWorkspacePath(st, d.ComposeFile)
+	if err != nil {
+		return fmt.Errorf("官方 compose 文件定位失败: %w", err)
+	}
+	if _, err := os.Stat(composePath); err != nil {
+		return fmt.Errorf("官方 compose 文件不存在: %s（%w）", composePath, err)
+	}
+
+	// .env：官方 compose 常常依赖 .env，而仓库里通常只提供 .env.example。
+	if err := ensureEnvFile(st, d, composePath); err != nil {
+		st.Log.Warn("准备 env 文件失败（继续尝试启动）", "err", err)
+	}
+
+	project := projectName(st.Task.ID)
+	overridePath, names, err := writeDeployOverride(st, project, d)
+	if err != nil {
+		return err
+	}
+	st.DeployFiles = []string{composePath, overridePath}
+	st.ContainerNames = names
+
+	// 只用于日志与回收；官方模式下容器由 compose 文件定义，不复用 BuildTopology。
+	st.Topology = &container.Topology{Project: project, Network: g.Network.Name}
+
+	st.Log.Info("使用官方 docker 资产启动",
+		"compose", composePath, "override", overridePath, "services", len(d.Services))
+
+	// 官方 compose 里写的是 Docker Hub 上的标准镜像名，直接 up 会走直连拉取，
+	// 在受限网络下必然失败（实测：registry-1.docker.io/v1/ 返回 EOF）。
+	// 所以先把镜像按「本地 → 官方 → 加速器」的顺序备好，再让 compose 用本地镜像。
+	if err := ensureComposeImages(ctx, st, cp, composePath); err != nil {
+		return err
+	}
+
+	if err := cp.UpFiles(ctx, project, st.DeployFiles); err != nil {
+		return err
+	}
+
+	// 就绪检查。
+	//
+	// 两个关键点：
+	//  1. **所有服务一起轮询**，共用一个截止时间。按服务顺序串行等待会让第一个服务
+	//     吃掉全部预算——实测 paopao-ce 的 app 排在前面、而真正慢的是 db（MySQL 首次
+	//     启动要 initdb + 导入初始化 SQL，6 分钟），结果 app 把 5 分钟预算耗光。
+	//  2. 容器自带 HEALTHCHECK 时优先用它的健康状态判定：官方镜像自己的健康检查
+	//     比我们猜的探针更可信。
+	deadline := time.Now().Add(officialReadyTimeout(st))
+	pending := make([]contracts.DeployService, len(d.Services))
+	copy(pending, d.Services)
+
+	for len(pending) > 0 {
+		var still []contracts.DeployService
+		for _, s := range pending {
+			name := names[s.As]
+			if officialServiceReady(ctx, st, cp, s, name) {
+				st.Log.Info("官方容器已就绪", "service", s.Service, "container", name)
+				continue
+			}
+			still = append(still, s)
+		}
+		pending = still
+		if len(pending) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			var namesLeft []string
+			for _, s := range pending {
+				namesLeft = append(namesLeft, s.As)
+			}
+			return fmt.Errorf("官方容器未在 %s 内就绪: %s",
+				officialReadyTimeout(st), strings.Join(namesLeft, ", "))
+		}
+		select {
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// officialServiceReady 判断一个官方服务是否已经就绪。
+func officialServiceReady(ctx context.Context, st *RunState, cp *container.ControlPlane,
+	s contracts.DeployService, name string) bool {
+
+	running, err := cp.Running(ctx, name)
+	if err != nil || !running {
+		return false
+	}
+	// 镜像自带健康检查时以它为准（-1 表示没有健康检查）。
+	if status := cp.HealthStatus(ctx, name); status != "" {
+		return status == "healthy"
+	}
+	if strings.TrimSpace(s.Ready) == "" {
+		return true
+	}
+	// 第一个参数是**实际容器名**：runProbeSetOn 不做逻辑名解析。
+	ok, _ := runProbeSetOn(ctx, st, name, "official:"+s.As,
+		[]contracts.Probe{{Cmd: s.Ready, Expect: contracts.Expect{ExitCode: intPtr(0)}}},
+		filepath.Join(st.OutDir, "evidence", "_prepare", "official@"+s.As),
+		probeTimeout(st))
+	return ok
+}
+
+// loadDotEnv 读取 .env 文件里的 KEY=VALUE（忽略注释与空行）。
+func loadDotEnv(path string) map[string]string {
+	out := map[string]string{}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+	}
+	return out
+}
+
+// reComposeVar 匹配 compose 的变量写法：${VAR:-default} / ${VAR} / $VAR。
+var reComposeVar = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
+
+// expandComposeVars 展开 compose 文件里的变量引用。
+//
+// 只做最基本的 KEY 查表与 `:-默认值`，并且**查不到又没有默认值时保留原样**——
+// 宁可让后续拉取报明确的镜像名错误，也不要把变量悄悄替换成空串。
+func expandComposeVars(s string, vars map[string]string) string {
+	return reComposeVar.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reComposeVar.FindStringSubmatch(m)
+		key := sub[1]
+		if key == "" {
+			key = sub[3]
+		}
+		if v, ok := vars[key]; ok && v != "" {
+			return v
+		}
+		if sub[2] != "" {
+			return sub[2]
+		}
+		return m
+	})
+}
+
+// ensureComposeImages 把官方 compose 里声明的镜像按「本地 → 官方 → 加速器」备好。
+//
+// 只处理带 `image:` 的服务：带 `build:` 的服务由 compose 自己构建，
+// 构建时的基础镜像拉取有它自己的失败路径，这里不越权干预。
+func ensureComposeImages(ctx context.Context, st *RunState, cp *container.ControlPlane, composePath string) error {
+	raw, err := os.ReadFile(composePath)
+	if err != nil {
+		return fmt.Errorf("读取官方 compose 失败: %w", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Image string `yaml:"image"`
+			Build any    `yaml:"build"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("解析官方 compose 失败: %w", err)
+	}
+
+	mirror := ""
+	if st.cfg != nil {
+		mirror = st.cfg.Tools.Runtime.ImageMirror
+	}
+
+	// 官方 compose 里常见 `${MYSQL_TAG:-8.0}` 这类变量，必须按 .env 展开后才是真实镜像名。
+	vars := loadDotEnv(filepath.Join(filepath.Dir(composePath), ".env"))
+
+	seen := map[string]bool{}
+	for name, svc := range doc.Services {
+		img := expandComposeVars(strings.TrimSpace(svc.Image), vars)
+		if img == "" || seen[img] {
+			continue
+		}
+		// 带 build 的服务用的是本地构建出的镜像名，不需要（也不应该）去远端拉。
+		if svc.Build != nil {
+			continue
+		}
+		seen[img] = true
+		if err := cp.EnsureImage(ctx, img, mirror); err != nil {
+			return fmt.Errorf("服务 %s 的镜像 %s 准备失败: %w", name, img, err)
+		}
+	}
+	if len(seen) > 0 {
+		st.Log.Info("官方镜像已就绪", "count", len(seen))
+	}
+	return nil
+}
+
+// resolveWorkspacePath 把「工作目录内的相对路径」解析成绝对路径。
+func resolveWorkspacePath(st *RunState, rel string) (string, error) {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return "", fmt.Errorf("路径为空")
+	}
+	if filepath.IsAbs(rel) {
+		return rel, nil
+	}
+	base := st.WorkspaceDir
+	if base == "" {
+		base = st.OutDir
+	}
+	return filepath.Join(base, filepath.FromSlash(rel)), nil
+}
+
+// ensureEnvFile 保证 compose 需要的 env 文件存在：缺失时从 .env.example 复制。
+func ensureEnvFile(st *RunState, d *contracts.Deploy, composePath string) error {
+	name := strings.TrimSpace(d.EnvFile)
+	if name == "" {
+		name = ".env"
+	}
+	dir := filepath.Dir(composePath)
+	// EnvFile 可能是「工作目录内的相对路径」（带目录分隔符），也可能只是文件名。
+	// 前者按工作目录解析，后者按 compose 所在目录解析——两种写法都要支持。
+	target := filepath.Join(dir, name)
+	if strings.ContainsAny(name, `/\`) {
+		if p, err := resolveWorkspacePath(st, name); err == nil {
+			target = p
+			dir = filepath.Dir(target)
+			name = filepath.Base(target)
+		}
+	}
+	if _, err := os.Stat(target); err == nil {
+		return nil
+	}
+	for _, cand := range []string{name + ".example", ".env.example", ".env.sample"} {
+		src := filepath.Join(dir, cand)
+		if _, err := os.Stat(src); err == nil {
+			b, rerr := os.ReadFile(src)
+			if rerr != nil {
+				return rerr
+			}
+			if werr := os.WriteFile(target, b, 0o644); werr != nil {
+				return werr
+			}
+			st.Log.Info("已从示例生成 env 文件", "from", cand, "to", name)
+			return nil
+		}
+	}
+	return fmt.Errorf("没有找到 %s 或它的示例文件", name)
+}
+
+// writeDeployOverride 生成 override 文件，把容器名钉成我们的命名。
+//
+// 返回 (override 路径, 逻辑名 → 实际容器名)。
+func writeDeployOverride(st *RunState, project string, d *contracts.Deploy) (string, map[string]string, error) {
+	type svcOverride struct {
+		ContainerName string `yaml:"container_name"`
+	}
+	doc := struct {
+		Services map[string]svcOverride `yaml:"services"`
+	}{Services: map[string]svcOverride{}}
+
+	names := make(map[string]string, len(d.Services))
+	for _, s := range d.Services {
+		name := project + "-" + s.As
+		doc.Services[s.Service] = svcOverride{ContainerName: name}
+		names[s.As] = name
+	}
+
+	raw, err := yaml.Marshal(doc)
+	if err != nil {
+		return "", nil, fmt.Errorf("序列化 override 失败: %w", err)
+	}
+	dir := filepath.Join(st.OutDir, "deploy")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", nil, err
+	}
+	path := filepath.Join(dir, "compose.envgear.yml")
+	body := "# 由 EnvGear 生成：把官方 compose 的容器名钉死，方便探针与验收寻址。\n" + string(raw)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		return "", nil, err
+	}
+	return path, names, nil
+}
+
+// officialReadyTimeout 是官方容器就绪等待上限。
+func officialReadyTimeout(st *RunState) time.Duration {
+	if st != nil && st.cfg != nil {
+		return st.cfg.Tools.Runtime.ReadyTimeout()
+	}
+	return 120 * time.Second
 }
 
 // installMaterials 把计划里声明的物料复制进对应容器。

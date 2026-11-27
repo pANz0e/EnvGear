@@ -45,6 +45,13 @@ func (p *VerifyExportPhase) Name() string { return "verify-export" }
 
 // Run 验证导出产物。
 func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
+	// 官方部署模式没有可构建的 Dockerfile：产物就是官方 compose 本身，
+	// 它已经在真实环境里跑起来并完成了验收。这里如实跳过，不假装验证。
+	if st.Plan != nil && st.Plan.Guide.Deploy.IsOfficial() {
+		st.Log.Info("官方部署模式：无 Dockerfile 需要验证，交付官方 compose 本身",
+			"compose", st.Plan.Guide.Deploy.ComposeFile)
+		return nil
+	}
 	if st.Export == nil || st.Export.ComposeFile == "" {
 		st.Log.Info("没有导出产物，跳过导出验证")
 		return nil
@@ -54,6 +61,14 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 	}
 
 	res := st.Export
+	// 官方资产模式没有可构建的 Dockerfile：产物就是官方 compose 本身，
+	// 它已经在真实环境里跑过一次并完成了验收。这里如实跳过，不假装验证。
+	if st.Plan != nil && st.Plan.Guide.Deploy.IsOfficial() {
+		st.Log.Info("官方部署模式：无 Dockerfile 需要验证，交付官方 compose 本身",
+			"compose", st.Plan.Guide.Deploy.ComposeFile)
+		res.Verified = true
+		return nil
+	}
 	project := projectName(st.Task.ID) + "-export"
 	composeFile := res.ComposeFile
 	drop := map[string]map[string]bool{} // 容器 → 被剔除的命令

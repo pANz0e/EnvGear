@@ -40,7 +40,10 @@ type RunState struct {
 	Task       *Task
 	OutDir     string
 	StagingDir string
-	Log        *slog.Logger
+	// WorkspaceDir 是这次任务的工作目录：planner 把源码/POC 放在这里，
+	// 官方 docker 资产也以它为基准解析相对路径。
+	WorkspaceDir string
+	Log          *slog.Logger
 
 	// Plan 由规划阶段填充，后续阶段只读。
 	Plan *contracts.Plan
@@ -60,6 +63,9 @@ type RunState struct {
 	Control *container.ControlPlane
 	// Graph 是执行阶段物化出来的 stage 图。
 	Graph *contracts.StageGraph
+	// DeployFiles 是 official 模式下使用的 compose 文件列表（官方文件 + 我们的 override）。
+	// 非空表示这次任务直接跑官方 docker 资产，不派发 worker。
+	DeployFiles []string
 	// ContainerNames 是「计划里的逻辑容器名 → 实际 docker 容器名」的映射。
 	// 计划里写的是 web / victim，实际容器名带任务前缀，避免多任务撞名。
 	ContainerNames map[string]string
@@ -217,12 +223,28 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 
 	outDir := filepath.Join(s.opts.OutDir, task.ID)
-	stagingDir := filepath.Join(outDir, "materials")
-	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("创建输出目录失败: %w", err)
+	}
+
+	// 工作目录：任务期间所有「拿进来的东西」都放在这里，规划器与内核共用同一套路径。
+	//
+	//	workspace/
+	//	  src/   源码（用户提供或规划期 clone/下载）
+	//	  poc/   漏洞复现用的 PoC
+	//
+	// 内核只需要知道 workspace 的绝对路径：物料路径、官方 compose 的相对路径、
+	// 容器初始化时复制哪些源码，全部以它为基准解析，不再靠命令行里手工传目录。
+	workspaceDir := filepath.Join(outDir, "workspace")
+	stagingDir := filepath.Join(workspaceDir, "src")
+	for _, d := range []string{stagingDir, filepath.Join(workspaceDir, "poc")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("创建工作目录失败: %w", err)
+		}
 	}
 	absOut, _ := filepath.Abs(outDir)
 	absStaging, _ := filepath.Abs(stagingDir)
+	absWorkspace, _ := filepath.Abs(workspaceDir)
 
 	logger := s.opts.Logger.With("task", task.ID)
 
@@ -240,14 +262,15 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}()
 
 	state := &RunState{
-		Task:       task,
-		OutDir:     absOut,
-		StagingDir: absStaging,
-		LLMLog:     llmLog,
-		Log:        logger,
-		Runner:     exec.NewDockerRunner(),
-		Recipe:     NewRecipe(filepath.Join(absOut, "recipe.jsonl")),
-		cfg:        s.opts.Config,
+		Task:         task,
+		OutDir:       absOut,
+		StagingDir:   absStaging,
+		WorkspaceDir: absWorkspace,
+		LLMLog:       llmLog,
+		Log:          logger,
+		Runner:       exec.NewDockerRunner(),
+		Recipe:       NewRecipe(filepath.Join(absOut, "recipe.jsonl")),
+		cfg:          s.opts.Config,
 	}
 
 	// ---- 阶段零：环境自检 ----

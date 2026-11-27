@@ -114,7 +114,8 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 	req := planner.Request{
 		TaskID:        st.Task.ID,
 		RawInput:      st.Task.RawInput,
-		SourceDir:     st.Task.SourceDir,
+		WorkspaceDir:  st.WorkspaceDir,
+		PocDir:        filepath.Join(st.WorkspaceDir, "poc"),
 		StagingDir:    st.StagingDir,
 		AllowAutofill: st.Task.AllowAutofill,
 		MaxStages:     20,
@@ -207,7 +208,12 @@ func (s *PlannerPhase) buildClient() llm.Client {
 }
 
 func (s *PlannerPhase) buildToolEnv(st *RunState) *tools.Env {
-	root := st.Task.SourceDir
+	// 规划器的工作根目录 = 任务工作目录。
+	//
+	// 它既能读写 workspace 里的东西（源码/POC/下载物），又能**只读**访问
+	// 工作目录之外的绝对路径——用户会在自然语言里直接给出源码位置，
+	// 规划器必须能去确认那个路径。
+	root := st.WorkspaceDir
 	if root == "" {
 		root = st.OutDir
 	}
@@ -216,6 +222,7 @@ func (s *PlannerPhase) buildToolEnv(st *RunState) *tools.Env {
 		RootDir:      root,
 		StagingDir:   st.StagingDir,
 		AllowShell:   wt.AllowShellTools,
+		AllowAbsRead: true,
 		HTTP:         newHTTPClient(wt.WebFetch.MaxRedirects, wt.WebFetch.TimeoutS),
 		DownloadHTTP: newHTTPClient(wt.WebFetch.MaxRedirects, wt.Download.TimeoutS),
 		Limits: tools.Limits{

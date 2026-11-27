@@ -80,7 +80,8 @@ func (v *VerifyPhase) Run(ctx context.Context, st *RunState) error {
 		return nil
 	}
 
-	// 环境都没建成的话，验收毫无意义——这里的结论是「跳过」，不是「失败」。
+	// 官方部署模式没有 worker 里程碑，图的「全部通过」由执行阶段统一标记为 skipped，
+	// 所以这里用「没有失败节点」来判断环境是否建成。
 	if st.Graph == nil || !st.Graph.AllPassed() {
 		st.Acceptance = &AcceptanceResult{
 			State:  AcceptanceSkipped,
@@ -104,6 +105,15 @@ func (v *VerifyPhase) Run(ctx context.Context, st *RunState) error {
 		res.Diagnosis = v.diagnose(ctx, st, res)
 	}
 
+	// L2：仓库自带的测试（官方部署模式下由 deploy.test_cmd 给出）。
+	// 它比「服务活着」更能证明项目的代码真的在工作；没有就跳过，不做假。
+	if res.State == AcceptancePass {
+		if err := v.runProjectTests(ctx, st); err != nil {
+			res.State = AcceptanceFail
+			res.Reason = err.Error()
+		}
+	}
+
 	st.Acceptance = res
 	v.writeEvidence(st, res)
 
@@ -121,6 +131,43 @@ func (v *VerifyPhase) Run(ctx context.Context, st *RunState) error {
 	default:
 		return fmt.Errorf("任务级验收状态异常: %s", res.State)
 	}
+}
+
+// runProjectTests 跑仓库自带的测试命令（L2 验收）。
+//
+// 只在计划显式给出 deploy.test_cmd 时执行：很多仓库没有测试、或者测试需要
+// 一整套外部依赖，硬套会制造假失败。测试跑不完一律判失败，绝不能当通过。
+func (v *VerifyPhase) runProjectTests(ctx context.Context, st *RunState) error {
+	d := st.Plan.Guide.Deploy
+	if strings.TrimSpace(d.TestCmd) == "" {
+		return nil
+	}
+	runIn := d.TestRunIn
+	if runIn == "" {
+		runIn = st.Plan.Guide.Acceptance.RunIn
+	}
+	timeout := time.Duration(d.TestTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+
+	st.Log.Info("执行仓库自带测试（L2 验收）",
+		"cmd", oneLine(d.TestCmd, 160), "run_in", runIn, "timeout", timeout)
+
+	probe := contracts.Probe{
+		Cmd:    d.TestCmd,
+		Expect: contracts.Expect{ExitCode: intPtr(0)},
+	}
+	probe.Expect = contracts.Expect{ExitCode: intPtr(0)}
+	dir := filepath.Join(st.OutDir, "evidence", "acceptance", "project-tests")
+	// 第一个参数是**实际容器名**：runProbeSetOn 不做逻辑名解析。
+	ok, results := runProbeSetOn(ctx, st, st.ResolveTarget(runIn), "acceptance:tests",
+		[]contracts.Probe{probe}, dir, timeout)
+	if ok {
+		st.Log.Info("仓库自带测试通过")
+		return nil
+	}
+	return fmt.Errorf("仓库自带测试未通过: %s", oneLine(probeSummary(results), 300))
 }
 
 // runOnce 跑一次验收并给出四态判定。

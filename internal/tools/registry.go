@@ -102,6 +102,12 @@ type Env struct {
 	RootDir string
 	// StagingDir 是物料暂存区，规划期取到的物料落在这里。
 	StagingDir string
+	// AllowAbsRead 允许**读取**工作目录之外的绝对路径。
+	//
+	// 规划器需要它：用户会在自然语言里说「源码在 /path/to/proj」，
+	// 规划器必须能去确认那个路径真的存在、里面有什么，否则无法把物料路径写进计划。
+	// 写操作仍然被限制在工作目录内。
+	AllowAbsRead bool
 	// AllowShell 决定是否注册需要外部进程的工具（git / tar）。
 	AllowShell bool
 	// HTTP 是网页抓取用的客户端（短超时）。
@@ -141,6 +147,11 @@ func (e *Env) SafePath(p string) (string, error) {
 	abs, err := filepath.Abs(abs)
 	if err != nil {
 		return "", fmt.Errorf("解析路径失败: %w", err)
+	}
+	if e.AllowAbsRead && filepath.IsAbs(p) {
+		// 只读工具（fs_list / fs_read / fs_find / fs_grep）走这条路读到工作目录之外。
+		// 写操作不经过 SafePath，仍然被限制在工作目录内。
+		return abs, nil
 	}
 	for _, root := range roots {
 		rel, relErr := filepath.Rel(root, abs)

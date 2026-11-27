@@ -19,8 +19,10 @@ const (
 	PlannerReplan  = "planner.replan.md"
 	WorkerSystem   = "worker.system.md"
 	VerifyDiagnose = "verify.diagnose.md"
-	SubAgentSystem = "shared/subagent.system.md"
-	CompactionNote = "shared/compaction.system.md"
+	// ExportDockerfile 是「把构建配方翻译成 Dockerfile」的一次性对话提示词。
+	ExportDockerfile = "export.dockerfile.md"
+	SubAgentSystem   = "shared/subagent.system.md"
+	CompactionNote   = "shared/compaction.system.md"
 )
 
 // Loader 读取提示词。

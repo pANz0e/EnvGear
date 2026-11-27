@@ -196,6 +196,7 @@ type RuntimeCfg struct {
 	RollbackOnRetry *bool `yaml:"rollback_on_retry"`
 	// Cleanup 取 keep（默认）或 remove：任务结束后是否回收容器与快照镜像。
 	Cleanup string `yaml:"cleanup"`
+
 	// ReadyTimeoutSec 是等待容器就绪的上限（秒）。
 	// 就绪是「等出来的」：postgres 首次启动要 initdb，服务 Up 的瞬间还没监听。
 	ReadyTimeoutSec int `yaml:"ready_timeout_sec"`

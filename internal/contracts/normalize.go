@@ -192,8 +192,16 @@ func Validate(p *Plan) Report {
 		r.errf("error", "decision", "取值非法: %q", p.Decision)
 	}
 
+	// ---- 物料名（任务类型分支要先知道物料名，才能校验 poc_source 指向） ----
+	declaredMounts := map[string]bool{}
+	for _, m := range g.Mounts {
+		if strings.TrimSpace(m.Name) != "" {
+			declaredMounts[m.Name] = true
+		}
+	}
+
 	// ---- 任务类型分支 ----
-	validateTask(&r, g)
+	validateTask(&r, g, declaredMounts)
 
 	// ---- 容器 ----
 	containers := map[string]bool{}
@@ -286,8 +294,16 @@ func Validate(p *Plan) Report {
 		}
 	}
 
+	// ---- 部署模式 ----
+	official := validateDeploy(&r, g, containers)
+
 	// ---- 里程碑 ----
-	validateStages(&r, g, containers, mountNames)
+	if official {
+		// official 模式不派发 worker：计划里允许（并且期望）没有 stage。
+		validateOfficialStages(&r, g)
+	} else {
+		validateStages(&r, g, containers, mountNames)
+	}
 
 	// ---- 验收 ----
 	validateAcceptance(&r, g, containers)
@@ -303,8 +319,78 @@ func Validate(p *Plan) Report {
 	return r
 }
 
+// validateDeploy 校验部署块。返回是否走 official（官方 docker 资产）路径。
+func validateDeploy(r *Report, g *Guide, containers map[string]bool) bool {
+	d := &g.Deploy
+	mode := strings.ToLower(strings.TrimSpace(d.Mode))
+	if mode == "" {
+		mode = DeploySynth
+	}
+	if mode != DeployOfficial && mode != DeploySynth {
+		r.errf("error", "guide.deploy.mode", "取值非法: %q（应为 official / synthesized）", d.Mode)
+		return false
+	}
+	if mode == DeploySynth {
+		d.Mode = DeploySynth
+		return false
+	}
+	d.Mode = DeployOfficial
+
+	if strings.TrimSpace(d.ComposeFile) == "" {
+		r.errf("error", "guide.deploy.compose_file",
+			"official 模式必须给出官方 compose 文件在工作目录内的相对路径")
+	}
+	if len(d.Services) == 0 {
+		r.errf("error", "guide.deploy.services",
+			"official 模式必须列出 compose 服务到逻辑容器名的映射（acceptance.run_in 要用）")
+	}
+	seenSvc, seenAs := map[string]bool{}, map[string]bool{}
+	for i, s := range d.Services {
+		f := fmt.Sprintf("guide.deploy.services[%d]", i)
+		if strings.TrimSpace(s.Service) == "" {
+			r.errf("error", f+".service", "缺少 compose 服务名")
+		}
+		if strings.TrimSpace(s.As) == "" {
+			r.errf("error", f+".as", "缺少逻辑容器名")
+			continue
+		}
+		if seenSvc[s.Service] {
+			r.errf("error", f+".service", "服务重复: %s", s.Service)
+		}
+		if seenAs[s.As] {
+			r.errf("error", f+".as", "逻辑容器名重复: %s", s.As)
+		}
+		seenSvc[s.Service], seenAs[s.As] = true, true
+		if !containers[s.As] {
+			r.errf("error", f+".as",
+				"逻辑容器名 %s 必须同时出现在 guide.containers 里（否则探针无法寻址）", s.As)
+		}
+	}
+	if d.TestCmd != "" && d.TestRunIn == "" {
+		r.errf("error", "guide.deploy.test_run_in", "给出了 test_cmd 就必须说明在哪个容器里跑")
+	}
+	if d.TestRunIn != "" && !containers[d.TestRunIn] {
+		r.errf("error", "guide.deploy.test_run_in", "容器不存在: %s", d.TestRunIn)
+	}
+	return true
+}
+
+// validateOfficialStages 校验 official 模式下的 stage：只允许控制面做准备工作。
+func validateOfficialStages(r *Report, g *Guide) {
+	for i, s := range g.Stages {
+		f := fmt.Sprintf("guide.stages[%d]", i)
+		if s.Container != "@control" {
+			r.errf("error", f+".container",
+				"official 模式不派发 worker，stage 只能跑在 @control 上（当前 %s）", s.Container)
+		}
+		if len(s.Check) == 0 {
+			r.errf("error", f+".check", "stage 至少要有一条探针")
+		}
+	}
+}
+
 // validateTask 按 kind 分别校验，并强制「互斥子块」只有一个。
-func validateTask(r *Report, g *Guide) {
+func validateTask(r *Report, g *Guide, mountNames map[string]bool) {
 	t := &g.Task
 	if strings.TrimSpace(t.ID) == "" {
 		r.errf("error", "guide.task.id", "缺少任务标识")
@@ -342,6 +428,14 @@ func validateTask(r *Report, g *Guide) {
 		}
 		if strings.TrimSpace(c.POCSource) == "" {
 			r.warnf("guide.task.cve.poc_source", "建议说明利用代码来源（inline 或物料名）")
+		} else if !strings.EqualFold(c.POCSource, "inline") {
+			// 非 inline 必须指向一份真实声明的物料，否则验收要用的 PoC 根本不在环境里。
+			// 用户给了 PoC 就必须用它来验收——这是这类任务的唯一可信证据。
+			name := strings.TrimPrefix(strings.TrimSpace(c.POCSource), "material:")
+			if !mountNames[name] {
+				r.errf("error", "guide.task.cve.poc_source",
+					"poc_source=%q 不是已声明的物料名（需要一份 PoC 物料，或用 inline）", c.POCSource)
+			}
 		}
 
 	case "project_run":

@@ -56,9 +56,17 @@ providers:
 roles:
   planner:
     provider: deepseek
-    allow_native_web_search: true
+    # DeepSeek 官方检索必须走我们显式调用，而不是服务端原生工具。
+    #
+    # 开原生检索时，检索发生在 DeepSeek 侧、结果直接并进同一次 completion，
+    # 我们在 tool_calls 里看不到它，也无法统计「到底查了什么、读了哪一页」。
+    # 实测 medusa 那轮：61 次工具调用里 web_fetch 只有 1 次、web_search 0 次，
+    # 官方部署文档一页都没读——就是原生检索只给了摘要却没落到抓取。
+    # 关掉它之后，模型必须调用我们的 web_search（→ DeepSeek /v1/tools/search），
+    # 再从结果里挑 URL 走 web_fetch（→ DeepSeek /v1/tools/fetch），全程可审计。
+    allow_native_web_search: false
     allow_builtin_web_search: true
-    max_steps: 32
+    max_steps: 80
   worker:
     provider: deepseek
     allow_native_web_search: false
@@ -90,20 +98,24 @@ tools:
   runtime:
     shell_timeout_sec: 600        # worker 一条容器内命令的超时（构建可能很久）
     shell_summary_bytes: 4000     # 回给 worker 的输出摘要上限；完整输出始终落盘
-    # 单条 stage 探针的超时。注意探针**自己可能带等待循环**（等端口监听、等健康接口），
+    # MySQL 在 Windows 上实测要 3~4 分钟；给不到就会把「还在初始化」误判成「起不来」。
     # 这里必须比探针内部的等待预算更长，否则「服务还没起来」会被误判成「起不来」。
     probe_timeout_sec: 180
+    # 等待容器就绪的上限。MySQL 首次启动要 initdb + 导入初始化 SQL，
+    # 实测在 Windows/Docker 上要 3~4 分钟；给不到就会把「还在初始化」误判成「起不来」。
+    ready_timeout_sec: 300
     # 容器资源总量占宿主可用量（docker info 的 NCPU/MemTotal）的比例上限。
     # 计划里的 cpus/memory 由规划器按经验写，超配会被内核 OOM；这里统一封顶。
     resource_budget_ratio: 0.4
-    ready_timeout_sec: 120       # 等待容器就绪的上限（postgres initdb / 服务预热）
+    # 等待容器就绪的上限。官方数据库镜像首次启动要 initdb + 导入初始化 SQL，
     max_parallel_workers: 4       # 同时执行的容器数上限
     stage_max_rounds: 3           # 单个 stage 未写 retries 时的默认重试轮次
     max_replans: 2                # 单个任务内允许的局部重规划次数（0 = 禁止）
     snapshot_after_stage: true    # 每个 stage 成功后 docker commit 一个回滚点
     rollback_on_retry: true       # stage 重试前先回滚到最近成功快照（从干净状态重来）
     cleanup: keep                 # keep（保留现场便于排查）| remove（任务结束后回收容器与快照）
-    image_mirror: "docker.m.daocloud.io"  # 拉取顺序：本地 → 官方 → 加速器；留空则只试前两个
+    image_mirror: "docker.m.daocloud.io"  # 拉取顺序：本地 → 官方 → 加速器
+
 
   # 服务商检索接口（Search / Fetch）。provider 取上面 providers 里的 name。
   #

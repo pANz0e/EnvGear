@@ -54,15 +54,29 @@ func (e *ExecutePhase) Run(ctx context.Context, st *RunState) error {
 		st.Log.Warn("计划要求补充信息，跳过执行阶段")
 		return nil
 	}
-	if st.Topology == nil {
-		return fmt.Errorf("拓扑未准备，无法执行")
-	}
-
 	graph, err := contracts.Materialize(&st.Plan.Guide)
 	if err != nil {
 		return fmt.Errorf("物化 stage 图失败: %w", err)
 	}
 	st.Graph = graph
+
+	// 官方资产模式：环境已经由 `docker compose up` 拉起来了，没有需要 worker 搭的东西。
+	// 直接跳过整个执行阶段，把判定权交给验证器（这也是官方文档认可的做法：
+	// 部署方案就是官方文件本身，我们不该再自己搭一遍）。
+	if st.Plan.Guide.Deploy.IsOfficial() {
+		for _, n := range graph.Nodes() {
+			graph.MarkSkipped(n.Stage.ID)
+		}
+		st.Log.Info("官方部署模式：跳过执行阶段（不派发 worker）",
+			"compose", st.Plan.Guide.Deploy.ComposeFile,
+			"services", len(st.Plan.Guide.Deploy.Services))
+		return nil
+	}
+
+	if st.Topology == nil {
+		return fmt.Errorf("拓扑未准备，无法执行")
+	}
+
 	st.Log.Info("stage 图已物化", "order", strings.Join(graph.Order(), " → "),
 		"targets", strings.Join(graph.Targets(), ", "))
 

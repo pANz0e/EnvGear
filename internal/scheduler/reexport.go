@@ -35,9 +35,13 @@ func LoadRunState(outDir string, cfg *config.File, logger *slog.Logger) (*RunSta
 	}
 	contracts.Normalize(&plan)
 
+	// 配方可能不存在：官方部署模式根本不派发 worker，自然没有构建配方。
 	recipe, err := loadRecipe(filepath.Join(abs, "recipe.jsonl"))
 	if err != nil {
-		return nil, err
+		if !os.IsNotExist(err) {
+			return nil, err
+		}
+		recipe = NewRecipe(filepath.Join(abs, "recipe.jsonl"))
 	}
 
 	// 构造一个「所有 stage 已通过」的图：导出阶段要求环境已建成。
@@ -57,15 +61,24 @@ func LoadRunState(outDir string, cfg *config.File, logger *slog.Logger) (*RunSta
 		names[c.Name] = container.ContainerName(projectName(taskID), c.Name)
 	}
 
+	// 拓扑：synthesized 模式下执行阶段会检查它是否存在（官方模式不需要）。
+	topo, terr := BuildTopology(&plan, taskID)
+	if terr != nil {
+		return nil, fmt.Errorf("重建拓扑失败: %w", terr)
+	}
+
 	st := &RunState{
 		Task:           &Task{ID: taskID},
+		Topology:       &topo,
 		OutDir:         abs,
+		StagingDir:     filepath.Join(abs, "workspace", "src"),
+		WorkspaceDir:   filepath.Join(abs, "workspace"),
 		Log:            logger,
 		Runner:         exec.NewDockerRunner(),
 		Recipe:         recipe,
 		Plan:           &plan,
 		Graph:          graph,
-		Control:        container.NewControlPlane(abs),
+		Control:        container.NewControlPlane(abs), // 代理等配置在 RunPhases 前补齐
 		ContainerNames: names,
 		cfg:            cfg,
 	}
@@ -76,7 +89,8 @@ func LoadRunState(outDir string, cfg *config.File, logger *slog.Logger) (*RunSta
 func loadRecipe(path string) (*Recipe, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("读取 %s 失败: %w", path, err)
+		// 返回原始错误：调用方要用 os.IsNotExist 判断「配方本来就没有」。
+		return nil, err
 	}
 	defer f.Close()
 

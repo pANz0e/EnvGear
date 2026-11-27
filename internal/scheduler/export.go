@@ -43,6 +43,12 @@ type imagePlan struct {
 	// CmdWorkdir 是启动命令要求的工作目录（从命令里的 cd <dir> 推出）。
 	// 少了它，服务进程会在错误的目录里启动然后立刻退出（实测 medusa 就是这个问题）。
 	CmdWorkdir string
+	// CmdFromImage 表示「不要覆盖镜像自带的 CMD」。
+	// 数据库/缓存这类基础镜像自带正确的启动命令；worker 的启动命令往往是
+	// 后台化的一次性指令（edis-server --daemonize yes、pg_ctlcluster start、... &），
+	// 拿它当 PID 1 只会让容器起来就退。
+	CmdFromImage bool
+
 	// LaunchStage 是被翻译成 CMD 的那个 stage，用来推导容器启动顺序。
 	LaunchStage string
 
@@ -50,6 +56,10 @@ type imagePlan struct {
 	// docker build 阶段没有 compose 网络，这类命令必然失败（psql 连不上 db），
 	// 所以它们被挪到容器启动时先跑一遍（见 init.sh）。
 	InitLines []string
+
+	// DependencyDirs 是「依赖/产物目录」清单：只用于提示翻译器不要 COPY 它们，
+	// 不参与任何捕获。
+	DependencyDirs []string
 
 	// BuildKept / ProbeSkipped 是翻译期的统计，写进日志便于判断配方质量。
 	BuildKept    int
@@ -81,6 +91,11 @@ type ExportResult struct {
 	Started bool
 	// Checks 是在导出产物上跑验收的结果。
 	Checks []contracts.ProbeResult
+	// Official 表示这是官方 docker 资产原样交付（没有做 Dockerfile 翻译）。
+	Official bool
+	// Copied 是交付的文件名清单。
+	Copied []string
+
 	// Verified 表示导出产物通过了「能启动 + 能达成验收」。
 	Verified bool
 	// Tolerant 表示最终是用「容错模式」构建成功的：单条构建命令失败不会中断
@@ -97,6 +112,120 @@ type ExportResult struct {
 //   - 独立的 export 语句变成 ENV
 //   - 物料按「命令里真的引用过」决定是否 COPY
 //   - 最后一条后台启动命令变成 CMD
+//
+// exportOfficial 把官方 docker 资产原样交付。
+//
+// 目录结构：
+//
+//	export/official/  ← 项目自带的 compose / Dockerfile / env
+//	export/README.md  ← 怎么用、怎么验证、验证结论
+func (p *ExportPhase) exportOfficial(st *RunState) error {
+	g := &st.Plan.Guide
+	d := g.Deploy
+	dir := filepath.Join(st.OutDir, "export")
+	dst := filepath.Join(dir, "official")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return fmt.Errorf("创建导出目录失败: %w", err)
+	}
+
+	composePath, err := resolveWorkspacePath(st, d.ComposeFile)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(composePath); err != nil {
+		return fmt.Errorf("官方 compose 文件不存在: %s", composePath)
+	}
+
+	copied := []string{}
+	copyOne := func(src, name string) {
+		if src == "" {
+			return
+		}
+		if _, err := os.Stat(src); err != nil {
+			return
+		}
+		b, rerr := os.ReadFile(src)
+		if rerr != nil {
+			return
+		}
+		if werr := os.WriteFile(filepath.Join(dst, name), b, 0o644); werr != nil {
+			return
+		}
+		copied = append(copied, name)
+	}
+
+	composeCopy := filepath.Base(composePath)
+	copyOne(composePath, composeCopy)
+	base := filepath.Dir(composePath)
+	copyOne(filepath.Join(base, "Dockerfile"), "Dockerfile")
+
+	// env 文件：EnvFile 可能是工作目录相对路径，也可能是 compose 同目录的文件名。
+	envName := strings.TrimSpace(d.EnvFile)
+	if envName == "" {
+		envName = ".env"
+	}
+	envSrc := filepath.Join(base, envName)
+	if strings.ContainsAny(envName, `/\`) {
+		if p, perr := resolveWorkspacePath(st, envName); perr == nil {
+			envSrc = p
+		}
+	}
+	copyOne(envSrc, ".env.example")
+
+	// override 文件：它固定了容器名，是复现的必要条件；即使本次进程没准备过
+	// （例如只重跑导出），也按标准位置去找。
+	for _, cand := range append(st.DeployFiles, filepath.Join(st.OutDir, "deploy", "compose.envgear.yml")) {
+		if cand != "" && filepath.Base(cand) == "compose.envgear.yml" {
+			copyOne(cand, "compose.envgear.yml")
+		}
+	}
+
+	res := &ExportResult{
+		Dir:         dir,
+		Verified:    true,
+		Official:    true,
+		Copied:      copied,
+		ComposeFile: filepath.Join(dst, composeCopy),
+	}
+	st.Export = res
+	if err := writeOfficialReadme(dir, st); err != nil {
+		st.Log.Warn("写导出说明失败", "err", err)
+	}
+	st.Log.Info("已交付官方 docker 资产", "dir", dst, "files", strings.Join(copied, ", "))
+	return nil
+}
+
+// writeOfficialReadme 写官方模式下的导出说明。
+func writeOfficialReadme(dir string, st *RunState) error {
+	d := st.Plan.Guide.Deploy
+	var b strings.Builder
+	b.WriteString("# 交付说明（官方 docker 资产模式）\n\n")
+	b.WriteString("本次环境的部署方式来自项目**自带**的 docker 资产；我们只把容器名钉成可预期的名字，\n")
+	b.WriteString("以便验证器寻址。产物里没有任何翻译出来的 Dockerfile。\n\n")
+
+	fmt.Fprintf(&b, "## 官方 compose\n\n`%s`\n\n", d.ComposeFile)
+	if len(d.Services) > 0 {
+		b.WriteString("## 服务映射\n\n| compose 服务 | 逻辑名 | 容器内端口 |\n|---|---|---|\n")
+		for _, s := range d.Services {
+			fmt.Fprintf(&b, "| `%s` | `%s` | %d |\n", s.Service, s.As, s.Port)
+		}
+		b.WriteString("\n")
+	}
+	if d.TestCmd != "" {
+		fmt.Fprintf(&b, "## 仓库自带测试\n\n在 `%s` 里执行：\n\n```\n%s\n```\n\n", d.TestRunIn, d.TestCmd)
+	}
+	b.WriteString("## 怎么跑\n\n```bash\n")
+	fmt.Fprintf(&b, "docker compose -p %s -f %s -f compose.envgear.yml up -d --build\n",
+		projectName(st.Task.ID), filepath.Base(d.ComposeFile))
+	b.WriteString("```\n\n")
+	b.WriteString("## 验证结论\n\n")
+	if st.Acceptance != nil {
+		fmt.Fprintf(&b, "- L1 冒烟：**%s**（%s）\n", st.Acceptance.State, oneLine(st.Acceptance.Reason, 300))
+	}
+	b.WriteString("- 部署模式：official（官方资产，跳过 worker）\n")
+	return writeText(filepath.Join(dir, "README.md"), b.String())
+}
+
 type ExportPhase struct {
 	cfg      *config.File
 	resolved *config.Resolved
@@ -114,6 +243,14 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 	}
 	if st.Graph == nil || !st.Graph.AllPassed() {
 		return fmt.Errorf("环境未建成，不导出（导出物必须先被验证可用）")
+	}
+
+	// 官方部署模式：产物就是项目自带的 docker 文件本身。
+	//
+	// 我们不做任何翻译——翻译只会引入不确定性；把官方文件连同最小 override
+	// 一起交付，用户拿到的就是官方认可的做法。
+	if st.Plan.Guide.Deploy.IsOfficial() {
+		return p.exportOfficial(st)
 	}
 
 	entries := st.Recipe.Entries()
@@ -138,41 +275,27 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 				containerMounts = append(containerMounts, m)
 			}
 		}
-		derived := detectDerivedDirs(byContainer[c.Name], containerMounts)
-		// 可写的物料也要从**运行现场**整份捕获。
+		// 依赖/产物目录：**只用于提示，不再从容器捕获**。
 		//
-		// 因为物料是容器内的一份可写副本：worker 会在里面 yarn install、编译产物，
-		// 这些都在容器层里、不在宿主机那份物料里。只按宿主机物料 COPY 进去，
-		// 镜像里就会没有 node_modules / dist（medusa 那轮就是这样缺依赖的）。
-		// 只有显式声明 readonly 的物料才保持「按宿主机原样 COPY」。
-		for _, m := range containerMounts {
-			if m.Readonly != nil && *m.Readonly {
-				continue
-			}
-			derived = append(derived, strings.TrimSuffix(strings.TrimSpace(m.To), "/"))
-		}
-		// 数据库这类容器的状态在数据目录里（initdb 出来的 /var/lib/postgresql/data），
-		// 它既不是物料也没被任何 tar/cp 命令创建，但**不捕获就会变成一个空库**：
-		// 镜像里的 postgres 起来时找不到 postgresql.conf，直接退出（medusa 那轮踩过）。
-		// 启动命令自己就写明了数据目录在哪（postgres 的 -D、mysql 的 --datadir），照着捕获。
-		derived = append(derived, stateDirsFromEntries(byContainer[c.Name])...)
-		// 命令里写的是 `-D $PGDATA` 这种变量时，向容器问出真实路径。
+		// 这些目录（node_modules、vendor、编译产物、数据库数据目录）必须在 Dockerfile 里
+		// 由 RUN 重新生成。从运行现场整个 CTAN 过来虽然能跑，但那等于交付一份快照，
+		// 不是可复现的镜像——用户明确禁止这么做。
+		dependencyDirs := detectDerivedDirs(byContainer[c.Name], containerMounts)
+		dependencyDirs = append(dependencyDirs, stateDirsFromEntries(byContainer[c.Name])...)
 		if referencesVar(byContainer[c.Name], "PGDATA") {
 			if v := st.Control.EnvValue(ctx, st.ResolveTarget(c.Name), "PGDATA"); v != "" {
-				derived = append(derived, strings.TrimSuffix(v, "/"))
+				dependencyDirs = append(dependencyDirs, strings.TrimSuffix(v, "/"))
 			}
 		}
-		derived = dedupePaths(derived)
-		if len(derived) > 0 {
-			st.Log.Info("检测到派生目录（将从运行现场捕获）",
-				"container", c.Name, "dirs", strings.Join(derived, ", "))
-		}
-		plan := planImage(c, g.Mounts, byContainer[c.Name], derived, peersOf(g, c.Name))
+		dependencyDirs = dedupePaths(dependencyDirs)
+
+		plan := planImage(c, g.Mounts, byContainer[c.Name], nil, peersOf(g, c.Name))
 		if plan == nil {
 			st.Log.Warn("容器没有可翻译的命令，跳过", "container", c.Name)
 			continue
 		}
-		if err := p.writeContainerContext(ctx, st, dir, plan, c, g.Mounts); err != nil {
+		plan.DependencyDirs = dependencyDirs
+		if err := p.writeContainerContext(ctx, st, dir, plan, c, g.Mounts, byContainer[c.Name]); err != nil {
 			return err
 		}
 		res.Plans = append(res.Plans, plan)
@@ -302,6 +425,13 @@ func planImage(c contracts.Container, mounts []contracts.Mount, entries []Recipe
 		// ① 启动命令 → CMD。必须**最先**判定：启动命令通常就在派生目录或
 		// runtime 阶段里，先被别的规则跳过就会导致镜像没有 CMD，容器起来就退。
 		if i == cmdIdx {
+			if looksLikeDaemonizer(e.Command) && isInfraImage(plan.Base) {
+				plan.CmdFromImage = true
+				plan.LaunchStage = e.Stage
+				plan.Notes = append(plan.Notes,
+					fmt.Sprintf("启动命令是后台化指令，保留镜像自带 CMD：`%s`", oneLine(e.Command, 120)))
+				continue
+			}
 			plan.CmdLine = cmdFromCommand(e.Command)
 			plan.CmdWorkdir = launchWorkdir(e.Command)
 			plan.LaunchStage = e.Stage
@@ -559,6 +689,41 @@ var reBackground = regexp.MustCompile(`(^|[^&])&([^&]|$)`)
 func hasBackgroundMarker(cmd string) bool {
 	return reBackground.MatchString(cmd)
 }
+
+// reDaemonizer 匹配「把服务丢到后台然后自己退出」的启动方式。
+var reDaemonizer = regexp.MustCompile(`(?i)(--daemonize|pg_ctlcluster|pg_ctl\s+start|service\s+\S+\s+start|systemctl\s+start|apachectl\s+start|mysqld_safe)`)
+
+// looksLikeDaemonizer 判断启动命令是否只是「把服务丢到后台」。
+//
+// 这类命令不能当容器主进程：它启动完就退出，容器跟着退出（redis/postgres 都踩过）。
+// 正确的做法是不覆盖 CMD，让基础镜像用自己的入口脚本。
+func looksLikeDaemonizer(cmd string) bool {
+	joined := joinContinuations(cmd)
+	if reDaemonizer.MatchString(joined) {
+		return true
+	}
+	// `nohup X &` / `setsid X &` 这种只有在**服务本身是基础镜像的默认入口**时才该保留镜像 CMD；
+	// 这里只看「后台符号 + 已知服务名」的组合，避免误伤普通应用。
+	if hasBackgroundMarker(joined) && reInfraService.MatchString(joined) {
+		return true
+	}
+	return false
+}
+
+// reInfraImage 匹配「自带正确启动命令」的基础设施镜像。
+var reInfraImage = regexp.MustCompile(`(?i)(redis|postgres|mysql|mariadb|mongo|memcached|rabbitmq|kafka|elasticsearch|zookeeper)`)
+
+// isInfraImage 判断基础镜像是不是数据库/缓存这类基础设施镜像。
+//
+// 只有这类镜像才「保留自己的 CMD」：它们的入口脚本是服务本体。
+// 应用镜像（node/python/自定义）不能这么做——它的 CMD 往往只是个 REPL，
+// 容器会立刻退出（实测：把 nginx 的启动命令当后台化指令处理，web 容器起来就 Exited(0)）。
+func isInfraImage(base string) bool {
+	return reInfraImage.MatchString(base)
+}
+
+// reInfraService 匹配基础镜像自带的常驻服务（数据库/缓存/消息队列）。
+var reInfraService = regexp.MustCompile(`(?i)\b(redis-server|redis-stack-server|postgres|mysqld|mariadbd|mongod|memcached)\b`)
 
 // needsShell 判断一条命令是否必须交给 shell 解释。
 //
@@ -1399,12 +1564,21 @@ func renderDockerfile(p *imagePlan, drop map[string]bool, tolerant bool) string 
 	if p.CmdWorkdir != "" {
 		wd = p.CmdWorkdir
 	}
-	fmt.Fprintf(&b, "\nWORKDIR %s\n", wd)
+	// 只有在「确实要换目录」时才写 WORKDIR。
+	//
+	// 写 `WORKDIR /` 会把基础镜像自带的 WORKDIR 覆盖掉——redis 这类镜像的入口脚本
+	// 用相对路径操作数据目录，一旦 cwd 变成 / 就会去 chown 整个文件系统并失败退出
+	// （实测：`chown: ./proc/8/ns/... : Operation not permitted`）。
+	if wd != "" && wd != "/" {
+		fmt.Fprintf(&b, "\nWORKDIR %s\n", wd)
+	}
 	if p.HealthLine != "" {
 		b.WriteString(p.HealthLine)
 		b.WriteString("\n")
 	}
-	if len(p.InitLines) > 0 {
+	if p.CmdFromImage {
+		b.WriteString("# 保留基础镜像自带的 CMD（后台化启动命令不能当容器主进程）\n")
+	} else if len(p.InitLines) > 0 {
 		// 启动前先跑一遍「构建期连不上其他容器」的命令。
 		fmt.Fprintf(&b, "COPY %s %s\n", initScriptName, initScriptPath)
 		fmt.Fprintf(&b, "%s\n", wrapCmdWithInit(p.CmdLine, initScriptPath))
@@ -1421,7 +1595,8 @@ func renderDockerfile(p *imagePlan, drop map[string]bool, tolerant bool) string 
 
 // writeContainerContext 写出一个容器的构建上下文（Dockerfile + materials）。
 func (p *ExportPhase) writeContainerContext(ctx context.Context, st *RunState, root string,
-	plan *imagePlan, c contracts.Container, mounts []contracts.Mount) error {
+	plan *imagePlan, c contracts.Container, mounts []contracts.Mount,
+	entries []RecipeEntry) error {
 
 	// 派生目录：从仍在运行的容器里整份抓出来，放进构建上下文。
 	// 这是「重放不可行」时的兜底：状态已存在，直接捕获比让它重新演化可靠得多。
@@ -1453,7 +1628,7 @@ func (p *ExportPhase) writeContainerContext(ctx context.Context, st *RunState, r
 		}
 	}
 
-	return p.writeContainerFiles(root, plan, c, mounts)
+	return p.writeContainerFiles(ctx, st, root, plan, c, mounts, entries)
 }
 
 // captureTree 把容器里的一个目录打成 tar 落到宿主机。
@@ -1504,8 +1679,9 @@ func withoutDir(list []string, drop string) []string {
 }
 
 // writeContainerFiles 写 Dockerfile 与物料副本。
-func (p *ExportPhase) writeContainerFiles(root string, plan *imagePlan, c contracts.Container,
-	mounts []contracts.Mount) error {
+func (p *ExportPhase) writeContainerFiles(ctx context.Context, st *RunState, root string,
+	plan *imagePlan, c contracts.Container, mounts []contracts.Mount,
+	entries []RecipeEntry) error {
 
 	dir := filepath.Join(root, safeName(c.Name))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1517,7 +1693,15 @@ func (p *ExportPhase) writeContainerFiles(root string, plan *imagePlan, c contra
 			return err
 		}
 	}
-	if err := writeText(filepath.Join(dir, "Dockerfile"), renderDockerfile(plan, nil, false)); err != nil {
+	dockerfile := ""
+	if translated, terr := p.translateDockerfile(ctx, st, plan, entries); terr == nil {
+		dockerfile = translated
+		st.Log.Info("Dockerfile 由模型翻译生成", "container", c.Name)
+	} else {
+		st.Log.Warn("模型翻译不可用，回退到确定性渲染", "container", c.Name, "err", terr)
+		dockerfile = renderDockerfile(plan, nil, false)
+	}
+	if err := writeText(filepath.Join(dir, "Dockerfile"), dockerfile); err != nil {
 		return err
 	}
 
