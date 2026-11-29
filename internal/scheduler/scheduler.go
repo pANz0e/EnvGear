@@ -66,6 +66,9 @@ type RunState struct {
 	// DeployFiles 是 official 模式下使用的 compose 文件列表（官方文件 + 我们的 override）。
 	// 非空表示这次任务直接跑官方 docker 资产，不派发 worker。
 	DeployFiles []string
+	// HostPorts 是「逻辑容器名 → 容器内端口 → 宿主机端口」的实际映射。
+	// 端口是启动时才分配的，所以只能在 prepare 之后填，并且要跟着 state.json 一起持久化。
+	HostPorts map[string]map[int]int
 	// ContainerNames 是「计划里的逻辑容器名 → 实际 docker 容器名」的映射。
 	// 计划里写的是 web / victim，实际容器名带任务前缀，避免多任务撞名。
 	ContainerNames map[string]string
@@ -304,6 +307,7 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 		if err := st.Run(ctx, state); err != nil {
 			logger.Error("阶段失败", "stage", st.Name(), "err", err)
 			SaveRunState(state, st.Name()+"(failed)")
+			WriteUsage(state)
 			_ = WriteReport(state)
 			s.cleanupContainer(ctx, state, logger)
 			logger.Info("现场已保留，可用 resume 续跑",
@@ -315,6 +319,7 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 	logger.Info("流水线结束", "总耗时", time.Since(start).Round(time.Millisecond))
 
+	WriteUsage(state)
 	if err := WriteReport(state); err != nil {
 		logger.Warn("写汇总报告失败", "err", err)
 	}

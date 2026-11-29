@@ -37,7 +37,9 @@ type runStateFile struct {
 	UpdatedAt string           `json:"updated_at"`
 	Stages    []stageStateFile `json:"stages"`
 	Replans   int              `json:"replans"`
-	Note      string           `json:"note,omitempty"`
+	// HostPorts 是容器内端口 → 宿主端口，续跑后渲染使用说明要用。
+	HostPorts map[string]map[int]int `json:"host_ports,omitempty"`
+	Note      string                 `json:"note,omitempty"`
 }
 
 // stageStateFile 是一个里程碑的最终状态。
@@ -61,6 +63,7 @@ func SaveRunState(st *RunState, phase string) {
 		Phase:     phase,
 		UpdatedAt: time.Now().Format(time.RFC3339),
 		Replans:   st.Replans,
+		HostPorts: st.HostPorts,
 	}
 	if st.Graph != nil {
 		for _, n := range st.Graph.Nodes() {
@@ -198,6 +201,7 @@ func LoadResumable(outDir string, cfg *config.File, logger *slog.Logger) (*RunSt
 	}
 	if state != nil {
 		st.Replans = state.Replans
+		st.HostPorts = state.HostPorts
 	}
 	if logger != nil {
 		logger.Info("已恢复任务状态",
@@ -249,5 +253,6 @@ func (s *Scheduler) Resume(ctx context.Context, outDir string) (*RunState, error
 		SaveRunState(st, name+"(done)")
 		st.Log.Info("阶段完成", "stage", name, "耗时", time.Since(start).Round(time.Millisecond))
 	}
+	WriteUsage(st)
 	return st, nil
 }

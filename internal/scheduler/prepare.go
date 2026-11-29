@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -123,6 +124,9 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 			return err
 		}
 	}
+
+	// 实际端口映射：用户访问入口时要用，规划期不可能知道（随机分配）。
+	collectHostPorts(ctx, st, cp)
 
 	// 物料可用性校验：读不到物料的话，后面所有 stage 都会白跑。
 	for _, m := range g.Mounts {
@@ -271,6 +275,40 @@ func roundMem(v int64) int64 {
 	return v / (1 << 20) * (1 << 20)
 }
 
+// collectHostPorts 记录每个容器的「容器端口 → 宿主机端口」映射。
+//
+// 失败只记警告：端口映射是「给人看」的信息，不该因为它让准备阶段失败。
+func collectHostPorts(ctx context.Context, st *RunState, cp *container.ControlPlane) {
+	if st == nil || cp == nil {
+		return
+	}
+	st.HostPorts = map[string]map[int]int{}
+	for logical := range st.ContainerNames {
+		pm, err := cp.PortMap(ctx, st.ResolveTarget(logical))
+		if err != nil {
+			continue
+		}
+		if len(pm) > 0 {
+			st.HostPorts[logical] = pm
+			st.Log.Info("记录端口映射", "container", logical, "ports", fmtPortMap(pm))
+		}
+	}
+}
+
+// fmtPortMap 把端口映射排成可读文本。
+func fmtPortMap(pm map[int]int) string {
+	keys := make([]int, 0, len(pm))
+	for k := range pm {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%d→%d", k, pm[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
 // intPtr 便于构造 Expect.ExitCode。
 func intPtr(v int) *int { return &v }
 
@@ -377,6 +415,7 @@ func (p *PreparePhase) prepareOfficial(ctx context.Context, st *RunState, g *con
 			return ctx.Err()
 		}
 	}
+	collectHostPorts(ctx, st, cp)
 	return nil
 }
 
