@@ -65,7 +65,74 @@ type Guide struct {
 	Network    Network     `json:"network" yaml:"network"`
 	Stages     []Stage     `json:"stages" yaml:"stages"`
 	Acceptance Acceptance  `json:"acceptance" yaml:"acceptance"`
+	Usage      Usage       `json:"usage" yaml:"usage"`
 	Budget     Budget      `json:"budget" yaml:"budget"`
+}
+
+// Usage 说明「环境建好之后人怎么用」。
+//
+// 它是**给用户看的**，和 acceptance（给机器判定的检查）严格分开：
+// acceptance 可能在容器内跑、用容器内地址；usage 是宿主机上的操作手册——
+// 里面的路径一律用**容器内视角**写（`/`、`/poc/x.php`、容器内端口），
+// 宿主端口由内核在渲染时回填（规划期不可能知道随机分配的端口）。
+//
+// 两类任务的重点不同，所以用同一结构下的不同子块表达：
+//   - cve_repro：`poc`（怎么触发 + 修复版怎么对照）
+//   - project_run：`access`（用户能打开的入口列表）
+type Usage struct {
+	// Entry 是主入口，两类任务都要给。
+	Entry UsageEntry `json:"entry"`
+	// Access 是项目部署任务的可见入口（首页 / API / 管理台…）。
+	Access []UsageAccess `json:"access,omitempty" yaml:"access,omitempty"`
+	// POC 是漏洞复现任务的触发方式与修复版对照。
+	POC *UsagePOC `json:"poc,omitempty" yaml:"poc,omitempty"`
+	// Notes 是给用户的补充说明（坑、注意事项、常用命令）。
+	Notes []string `json:"notes,omitempty" yaml:"notes,omitempty"`
+}
+
+// UsageEntry 是主入口。
+type UsageEntry struct {
+	// Container 是逻辑容器名。
+	Container string `json:"container"`
+	// Path 是容器内的访问路径或工作目录（如 `/`、`/admin`、`/poc`）。
+	Path string `json:"path,omitempty" yaml:"path,omitempty"`
+	// Desc 一句话说明从这个入口能看到什么。
+	Desc string `json:"desc,omitempty" yaml:"desc,omitempty"`
+}
+
+// UsageAccess 是一个可访问的服务入口（项目部署任务）。
+type UsageAccess struct {
+	Container string `json:"container"`
+	// Port 是**容器内**端口；宿主端口由内核回填。
+	Port int    `json:"port"`
+	Path string `json:"path,omitempty" yaml:"path,omitempty"`
+	Desc string `json:"desc,omitempty" yaml:"desc,omitempty"`
+}
+
+// UsagePOC 是漏洞复现任务的利用方式。
+type UsagePOC struct {
+	// Harness 说明靶场从哪来：`material:<物料名>` 或 `inline`。
+	Harness string `json:"harness,omitempty" yaml:"harness,omitempty"`
+	// TriggerHTTP 形如 `GET /cve.php?poc=...`（路径用容器内视角）。
+	TriggerHTTP string `json:"trigger_http,omitempty" yaml:"trigger_http,omitempty"`
+	// TriggerCLI 是容器内命令行触发方式。
+	TriggerCLI string `json:"trigger_cli,omitempty" yaml:"trigger_cli,omitempty"`
+	// Expect 是触发成功的证据特征（如 `uid=0(root)`）。
+	Expect string `json:"expect,omitempty" yaml:"expect,omitempty"`
+	// Negative 是「修复版必须不触发」的对照。
+	Negative *UsageNegative `json:"negative,omitempty" yaml:"negative,omitempty"`
+}
+
+// UsageNegative 是修复版对照命令。
+type UsageNegative struct {
+	Cmd    string `json:"cmd"`
+	Expect string `json:"expect,omitempty" yaml:"expect,omitempty"`
+}
+
+// IsEmpty 判断 usage 是否什么都没写。
+func (u Usage) IsEmpty() bool {
+	return strings.TrimSpace(u.Entry.Container) == "" &&
+		len(u.Access) == 0 && u.POC == nil && len(u.Notes) == 0
 }
 
 // 部署模式。

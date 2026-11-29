@@ -307,6 +307,7 @@ func Validate(p *Plan) Report {
 
 	// ---- 验收 ----
 	validateAcceptance(&r, g, containers)
+	validateUsage(&r, g, containers, declaredMounts)
 
 	// ---- 预算 ----
 	if g.Budget.MaxWallClockSec < 0 {
@@ -560,6 +561,77 @@ func validateStages(r *Report, g *Guide, containers map[string]bool, mounts map[
 
 	if cyc := findCycle(g.Stages); len(cyc) > 0 {
 		r.errf("error", "guide.stages", "after 成环: %s", strings.Join(cyc, " -> "))
+	}
+}
+
+// validateUsage 校验「怎么用」块。
+//
+// 它是给用户看的操作手册，所以要求它描述的东西**真的存在**：
+// 容器要存在、端口要声明过、物料要声明过、CVE 任务的修复版对照要有 patch 版本。
+func validateUsage(r *Report, g *Guide, containers map[string]bool, mountNames map[string]bool) {
+	u := &g.Usage
+	if u.IsEmpty() {
+		// 没写不报错：老计划、或规划器判断「没什么可说的」都允许。
+		// 但 CVE 任务没写就等于用户不知道怎么触发，给一条警告。
+		if g.Task.Kind == "cve_repro" {
+			r.warnf("guide.usage", "CVE 任务建议写 usage（用户需要知道怎么触发、怎么对照修复版）")
+		}
+		return
+	}
+
+	checkContainer := func(field, name string) {
+		if strings.TrimSpace(name) == "" {
+			r.errf("error", field, "缺少容器名")
+			return
+		}
+		if !containers[name] {
+			r.errf("error", field, "容器不存在: %s", name)
+		}
+	}
+
+	checkContainer("guide.usage.entry.container", u.Entry.Container)
+
+	for i, a := range u.Access {
+		f := fmt.Sprintf("guide.usage.access[%d]", i)
+		checkContainer(f+".container", a.Container)
+		if a.Port <= 0 {
+			r.errf("error", f+".port", "容器内端口必须为正数")
+		} else if containers[a.Container] && !portDeclared(g, a.Container, a.Port) {
+			r.errf("error", f+".port",
+				"端口 %d 没有出现在容器 %s 的 ports 里（用户会访问一个没发布的端口）", a.Port, a.Container)
+		}
+	}
+
+	if u.POC != nil {
+		if g.Task.Kind != "cve_repro" {
+			r.errf("error", "guide.usage.poc", "只有 cve_repro 任务可以有 poc 块")
+		}
+		if g.Acceptance.Kind != "poc" {
+			r.errf("error", "guide.usage.poc", "写了 poc 块时 acceptance.kind 必须是 poc")
+		}
+		if u.POC.TriggerHTTP == "" && u.POC.TriggerCLI == "" {
+			r.errf("error", "guide.usage.poc", "至少要给出 trigger_http 或 trigger_cli 之一")
+		}
+		if h := strings.TrimSpace(u.POC.Harness); h != "" && !strings.EqualFold(h, "inline") {
+			name := strings.TrimPrefix(h, "material:")
+			if !mountNames[name] {
+				r.errf("error", "guide.usage.poc.harness",
+					"harness=%q 不是已声明的物料名（或用 inline）", u.POC.Harness)
+			}
+		}
+		if u.POC.Negative != nil {
+			if g.Task.CVE == nil || strings.TrimSpace(g.Task.CVE.PatchVersion) == "" {
+				r.errf("error", "guide.usage.poc.negative",
+					"要给修复版对照，必须先写明 task.cve.patch_version")
+			}
+			if strings.TrimSpace(u.POC.Negative.Cmd) == "" {
+				r.errf("error", "guide.usage.poc.negative.cmd", "缺少对照命令")
+			}
+		}
+	}
+
+	if g.Task.Kind == "project_run" && len(u.Access) == 0 {
+		r.errf("error", "guide.usage.access", "项目部署任务至少要给一个可访问入口")
 	}
 }
 

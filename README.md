@@ -1,12 +1,14 @@
-﻿# EnvGear
+# EnvGear
 
-面向「环境构建 / 漏洞复现」的多智能体系统。本仓库当前包含三部分：
+面向「环境构建 / 漏洞复现」的多智能体系统：给一句自然语言任务，它规划、起容器、派执行智能体把环境搭出来、
+验收、最后交付「能复现的 Dockerfile / 官方部署文件 + 一份怎么用的说明书」。
 
-1. **智能体基类**（`internal/agent`）——一套可复用的对话-工具循环，含上下文压缩、错误恢复、后台慢操作、子智能体。
-2. **规划器**（`internal/planner`）——把自然语言任务变成可机器执行的环境构建计划。
-3. **调度器**（`internal/scheduler`）——系统入口：先做环境自检，再按阶段（Stage）驱动流水线。目前只挂了规划阶段。
+支持两类任务：
 
-执行阶段（worker 派发 / 分析器 / 验收器）尚未实现，但接口已经留好：任何新能力实现 `scheduler.Stage` 即可挂进流水线，不需要改调度器本体。
+| 任务类型 | 目标 | 验收重点 |
+|---|---|---|
+| `cve_repro` | 在真实组件上复现某个 CVE | 用 PoC 触发并拿到**具体证据**（不是「返回 200」） |
+| `project_run` | 把一个项目跑起来 | 打到**用户可见入口**（首页/接口），并尽量跑一遍仓库自带测试 |
 
 ## 快速开始
 
@@ -22,32 +24,288 @@ $env:HTTPS_PROXY = "http://127.0.0.1:7897"
 # 3. 环境自检（不调用模型，不花钱）
 go run ./cmd/envgear doctor
 
-# 4. 跑一次规划
-go run ./cmd/envgear plan --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
+# 4. 一条命令跑完：规划 → 起环境 → 执行 → 验收 → 导出 → 导出验证 → 使用说明
+go run ./cmd/envgear run --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
 
-# 5. 已有源码时直接让规划器读
-go run ./cmd/envgear plan --task "把这个项目跑起来" --source .\testdata\sample-service
+# 5. 任务描述也可以从文件读
+go run ./cmd/envgear run --task-file task.txt --id my-task
+
+# 6. 中途 Ctrl+C / kill 之后，从断点继续（已通过的里程碑会自动跳过）
+go run ./cmd/envgear resume --run runs/my-task
+
+# 7. 只想重跑导出相关阶段（调试翻译）
+go run ./cmd/envgear reexport --run runs/my-task --phases export,verify-export
 ```
 
-产出落在 `runs/<任务标识>/`：
+源码 / PoC 的位置**不需要额外参数**：直接写在任务描述里（「源码在 `D:\proj\foo`」「PoC 我放在 `E:\poc.jar`」），
+规划器会自己解析路径、确认存在，再写进计划。
 
-| 文件 | 内容 |
+## 产出物
+
+```
+runs/<任务标识>/
+├── plan.json / plan.yaml     计划（机器读 / 人读）
+├── summary.md                摘要报告：容器、物料、里程碑、探针、假设、警告
+├── USAGE.md                  怎么用这个环境（见「使用说明」）
+├── state.json                进度快照：每个里程碑的状态与快照 tag，resume 靠它
+├── recipe.jsonl              构建配方：成功且当前有效的命令（Kind 标注进/不进镜像）
+├── docker-compose.yaml       运行期拓扑（官方模式下是 deploy/ 里的 override）
+├── input.json                任务输入
+├── planner/                  规划期会话：transcript.json、tool_calls.jsonl、raw.txt
+├── workers/<容器>/           执行期会话：transcript.json、tool_calls.jsonl、stage-*.md、cmds/cmd-NNN/
+├── evidence/                 探针证据：每个里程碑、每份物料、验收的 stdout/stderr/result
+├── workspace/{src,poc}/      工作目录：源码与 PoC（物料来源）
+├── llm/calls-*.jsonl         每次模型调用的请求与响应（默认开启）
+└── export/                   导出产物：Dockerfile + compose + README（官方模式下是 official/）
+```
+
+## 流水线
+
+```
+planner → prepare → execute → verify → export → verify-export
+   ↓         ↓         ↓         ↓        ↓           ↓
+  计划     起容器+放料  DAG 派发  任务级验收  翻译/交付   导出物能起来
+                                 （四态+测试）  Dockerfile  且验收仍通过
+```
+
+六个阶段都由 `scheduler` 统一串联：它们只实现 `PipelinePhase` 接口，互不调用，
+也不各自决定何时运行。
+
+### 两条部署路径
+
+| 模式 | 何时走 | 流程 | 产物 |
+|---|---|---|---|
+| `official` | 项目自带 docker 资产（compose / Dockerfile），或官方文档给了模板 | planner 只声明资产位置；**跳过 execute**，由验证器直接验收 | 官方文件 + `compose.envgear.yml`（钉死容器名，便于探针寻址） |
+| `synthesized` | 没有官方资产 | 完整走 worker 把环境搭出来 | 从构建配方翻译出来的 Dockerfile |
+
+判定写在计划的 `guide.deploy.mode`；`official` 时 `stages` 为空，内核不派发 worker。
+官方模式还要求：先按 `.env` 展开镜像变量、按「本地 → 官方源 → 加速器」把镜像备齐，再 `compose up --build`。
+
+### prepare：拓扑准备
+
+**合成模式**：
+
+1. 资源预算：`docker info` 读宿主可用量，按 `resource_budget_ratio`（默认 0.4）封顶后按比例压缩容器配额
+2. 镜像准备：本地 → 官方源 → 加速器
+3. 生成 compose（网络、容器、端口发布）并 `compose up -d`；容器以 `sleep infinity` 常驻，
+   生命周期与命令解耦，worker 全部用 `docker exec` 在里面干活
+4. **把物料复制进容器**（`docker cp`，不用卷），跑 `ready_check` 与 `mounts[].check`
+5. 记下**实际端口映射**（容器端口 → 宿主端口），供 `USAGE.md` 回填
+
+**官方模式**：
+
+1. 定位官方 compose，缺 `.env` 时从 `.env.example` 生成
+2. 按 `.env` 展开 compose 里的镜像变量，逐个把镜像备齐（本地 → 官方源 → 加速器）
+3. 生成 `compose.envgear.yml` 把 `container_name` 钉成我们的命名（否则探针无法寻址）
+4. `docker compose -f 官方 -f override up -d --build`，按 `deploy.services[].ready_cmd` 等就绪
+   （镜像自带 `HEALTHCHECK` 时优先用它的健康状态）
+5. 同样记下实际端口映射
+
+### execute：DAG 派发
+
+- 计划里的 `stages` 物化成 **DAG**：补反向边、算稳定拓扑序、维护节点状态
+- **一个容器一个 worker 长会话，同容器串行；跨容器并行**（受 `max_parallel_workers` 约束）
+- 节点就绪 = 直接前驱全部 `passed`/`skipped`；前置检查全过 → 整段 `skipped`
+- worker 干完 → **内核跑探针**（`sh -lc`，绝对路径）→ 全过才算 `passed`，并 `docker commit` 一个快照
+- 探针失败 → 回滚到最近成功快照 → **换冷重启的 worker**（只带机械事实摘要，区分「确定的/不确定的」）→ 重试
+- 同一失败签名连续 3 次 → 停止盲试，直接进入局部重规划
+- 重试耗尽 → **局部重规划**（失败 stage + 全部下游子图），受 `max_replans` 约束；
+  重规划 agent 是冷启动的，所以我们把「上一版为什么这么切」「已建立的状态」「范围内 stage 的现有定义」一起喂给它
+
+### worker：容器内执行
+
+- 工具只有三个：`shell`（容器内执行）、`read_log`、`grep_log`
+- `shell` 的 `kind` 参数**必填**：`build`（改变环境）或 `probe`（只观测）。这是导出时决定
+  「哪些命令进镜像」的唯一依据——medusa 那轮的配方里 131 条 build 阶段命令只有 11 条真在搭环境
+- 命令完整输出落盘到 `workers/<容器>/cmds/cmd-NNN/`，回给模型的只有「退出码 + 头尾摘要 + 全文路径」
+- 长日志不占上下文：模型用 `grep_log` 定位、`read_log` 看指定行区间
+- 没有联网/物料工具——需要的东西规划期已复制进容器，不该重下源码
+
+### verify：任务级验收
+
+stage 探针全过只说明「环境可能可用」；这里通过才说明「任务达成」。判定**纯代码**，保证可复现。
+
+| 状态 | 判据 | 含义 |
+|---|---|---|
+| `pass` | 断言满足 | 任务达成 |
+| `fail` | 命令跑通了但断言不满足 | 环境不达标 |
+| `invalid` | 退出码 126/127 或验收命令为空 | 验收标准本身有问题 |
+| `inconclusive` | 超时 / 容器不在 / 执行器故障 | 无法判定（会重跑一次） |
+| `skipped` | 环境都没建成 | 没资格跑验收 |
+
+两级验收：
+
+1. **L1 冒烟**：打到用户可见入口（首页 / `admin` / `app` / 接口），web 项目优先断言 HTML 特征
+2. **L2 仓库自带测试**（可选）：计划给了 `deploy.test_cmd` 时在容器内执行，退出码必须为 0。
+   实测 weave 就是靠 `go test ./pkg/...` 通过的这一关
+
+非通过时模型只被允许补一段**归因说明**，不改变四态。
+
+### export：翻译成 Dockerfile
+
+**合成模式**：翻译交给模型做，内核只负责「事实」与「校验」。
+
+| 谁 | 做什么 |
 |---|---|
-| `plan.json` | 机器可读的完整计划 |
-| `plan.yaml` | 同一份计划的人类可读形式 |
-| `summary.md` | 摘要报告：容器、物料、里程碑、探针、假设、警告 |
-| `transcript.json` | 完整对话转录（含每次工具调用） |
-| `tool_calls.jsonl` | 工具调用流水，便于排查 |
-| `llm/calls-*.jsonl` | **每次模型调用的请求与响应**（默认开启，见下） |
-| `llm/tools.json` | 本次会话的工具清单（只写一次） |
-| `planner_raw.txt` | 模型最后一次原始输出 |
-| `run.log` | 运行日志 |
+| 内核 | 挑出 `kind=build` 的命令（原样，不改写）、给出源码物料映射、标出依赖/产物目录与「构建期连不上其他容器」的命令 |
+| 模型 | 合并 RUN、把 `cd` 提成 `WORKDIR`、去掉日志重定向与探测包装、把后台服务改成前台、挑出启动命令写 `CMD` |
+| 内核 | 校验结构：有 `FROM`、不许 COPY 依赖目录、`COPY` 源必须是声明过的物料、有运行命令就必须有 `CMD` |
 
-### 模型调用日志
+为什么不全交给代码：命令到 Dockerfile 不是 1:1 映射。worker 写的 `cd /src && yarn install > /tmp/y.log 2>&1`
+和 Dockerfile 需要的「WORKDIR + 干净 RUN」之间隔着语义判断，规则越堆越像在猜。
+实测对方差最大的一个项目，模型自己发现「原命令用 `; echo EXIT=$?` 丢掉了退出码」并补了 `|| true`。
 
-每次调用大模型都会往 `runs/<任务标识>/llm/calls-*.jsonl` 追加一行，记录
-**本次新增的消息全文 + 完整上下文的结构摘要 + 完整响应（含未建模字段）+ 用量 + 延迟 + 错误分类**。
-`full_request: true` 时额外存完整上下文，可直接离线回放。
+构建偶尔失败时，把**失败日志 + 上一版 Dockerfile** 交还给模型重写（最多 3 轮），
+而不是由内核猜是哪条命令的问题。
+
+**官方模式**：不做任何翻译，把官方 compose / Dockerfile / env 示例连同我们的 override 一起交付，
+`verify-export` 直接跳过（产物本身就是官方文件，已经在真实环境里跑过）。
+
+### verify-export
+
+用导出的产物**重新构建并启动**，然后**在导出环境里再跑一遍任务级验收**——
+这才是「翻译正确」的证明，而不是「镜像构建成功」。
+
+### 使用说明（USAGE.md）
+
+环境验证通过后，内核按任务类型选一份模板渲染 `USAGE.md`：
+
+- CVE：被测组件与版本、靶场在哪、**触发命令**（HTTP / CLI）、**修复版对照**（必须不触发）、期望证据
+- 项目：入口列表（宿主地址）、怎么进容器、已验证的验收、停止与清理命令
+
+**分工**：路径与 PoC 语义由 planner 写进 `guide.usage`（它自己在规划期实测过）；
+宿主端口由内核回填（端口在 `compose up` 时才分配，规划期不可能知道）。
+planner 一律用**容器内视角**写（`/poc/x.php`、端口 8000），内核负责换成 `127.0.0.1:<宿主端口>`。
+
+### 断点续跑
+
+每个阶段进入/完成、每个里程碑通过/失败都会写一次 `state.json`，所以 Ctrl+C、`kill -9`、机器休眠之后现场都在：
+
+```bash
+envgear resume --run runs/<id>
+```
+
+恢复时**只恢复真正通过/跳过的里程碑**（失败的回退成待办，续跑会重试它们），
+然后从 `prepare` 重跑剩余阶段——已通过的自动跳过，重跑幂等。
+没有 `state.json` 时会明确警告「无法判断进度，会重跑全部里程碑」，不假装有进度。
+
+## 关键设计
+
+### 物料：复制进容器，不进卷
+
+物料（`guide.mounts[]`）在容器启动后由 `docker cp` 复制进去，**不用 compose 卷**。
+
+理由：卷是宿主机目录，不在容器层里——回滚到快照时卷里的改动不会跟着回滚、快照拍不到、
+导出时又得单独把宿主目录塞进构建上下文。三者口径不一致，就会出现「看起来回滚了、实际没有」的环境。
+
+复制进去的是**可写副本**：worker 可以直接在里面 `npm install` / `make` / 改配置。
+宿主上的 `local_path` 永远不受影响；副本被改坏也不怕——重试会回滚到快照，容器重建会重新复制一份。
+
+### 资源预算：谁也超不过宿主
+
+计划里的 `cpus` / `memory` 是规划器按经验写的，它不知道跑在哪台机器上。实测有一轮要了 6 CPU / 10Gi，
+而 Docker VM 只有 12 CPU / 7.4Gi —— 内存超配、容器被 OOM 杀掉、后续探针全部报 `No such container`。
+所以准备阶段会读 `docker info` 的 `NCPU` / `MemTotal`，按比例封顶后再按比例压缩，并把
+「要了多少 / 给了多少」写进日志。
+
+### 工具层的安全边界
+
+规划期工具**只读外部世界、只写工作目录**，没有工具能修改容器或改系统配置。
+即使规划器被网页内容注入，最坏结果也只是「产出一份烂计划」，会被计划校验器拦下。
+
+唯一有副作用的兜底 `shell` 带破坏性片段拦截与密钥剥离，并限制在工作目录内——
+但它不是沙箱（拦不住命令内部写的绝对路径）。真正的隔离由执行阶段的容器承担。
+
+联网工具不做域名白名单，只做地址空间过滤：拒绝回环 / 私有网段 / 链路本地地址（含云元数据端点）
+与非 HTTP/HTTPS 协议。用量由预算控制（工具调用次数、检索次数、抓取字节数）。
+
+### 检索：服务商优先，自建兜底
+
+`web_search` 是一个壳，按可用性自动选后端：
+
+1. **服务商检索接口**（`tools.retrieval.provider`，例如 DeepSeek 的 `/v1/tools/search`、`/v1/tools/fetch`）：
+   由**我们的代码**执行，可控、可计数、可审计；`web_fetch` 优先用它拿 Markdown；
+2. **自建后端**（`web_search.builtin_backend`）+ 本地 HTTP 抓取；
+3. **服务端原生检索**（能力开关 `allow_native_web_search`）：模型在服务商侧检索，我们看不到过程。
+
+**planner 默认关掉原生检索**：开着的时候检索发生在服务商侧、结果并进同一次 completion，
+`tool_calls` 里看不到「到底查了什么、读了哪一页」。实测有一轮 61 次工具调用里 `web_fetch` 只有 1 次，
+官方部署文档一页都没读——原生检索只给了摘要却没落到抓取。关掉后模型必须显式调用
+`web_search` → `web_fetch`，全程可审计。
+
+### 工具装配：一个 Profile 决定要哪些工具组
+
+`tools.Assemble(profile, opts)` 按声明装配，而不是为每个智能体复制一份代码：
+
+```go
+type Profile struct {
+    Name       string
+    FS         bool // fs_list / fs_read / fs_grep / fs_find
+    Web        bool // web_search / web_fetch
+    Material   bool // download / unpack / git_clone
+    Shell      bool // shell（兜底）
+    Background bool // background_run / background_poll
+    SubAgent   bool // spawn_subagent
+}
+```
+
+规划器用 `tools.ReconProfile`：文件系统 4 个、联网 2 个、物料 3 个（`git_clone` 取决本机是否装了 git）、
+兜底 `shell`、后台 2 个、子智能体 1 个——只读外部世界 + 把物料取到工作目录。
+worker 不走这套装配：它的工具面刻意只保留容器内三个（见「worker」一节），避免它跑去做规划期的活。
+
+### 上下文压缩阈值：按模型窗口算，不写死
+
+`agent.max_context_chars: 0`（默认）表示按 provider 的 `context_window_tokens` 自动推算：
+
+```
+阈值字符数 = 窗口 token × 3 字符/token × 70%
+```
+
+128k 窗口 → 约 268,800 字符；1M 窗口 → 约 2,100,000 字符。不写死是因为同一个阈值对 128k 会在快满时才压缩、
+对 1M 会在只用了百分之几时白压一次。
+
+### 计划的硬约束
+
+计划里不能出现具体命令（只给方向），每个里程碑必须有机器可判定的探针与幂等前置检查，
+执行容器的镜像必须固定 tag。校验器「偏向放手」：只有破坏这些不变量才硬拒绝，规模与风格问题只警告。
+
+`usage` 块的校验偏向「保证描述的东西真实存在」：容器名必须在 `containers` 里、`access[].port` 必须是
+该容器声明过的端口、`poc.harness` 若写 `material:x` 则 `x` 必须已声明、`poc.negative` 非空则必须有
+`cve.patch_version`。`project_run` 缺 `access`、`cve_repro` 缺 `poc` 都会被拒——否则用户拿到的说明书是空的。
+
+## 目录结构
+
+```
+EnvGear/
+├── cmd/envgear/          命令行入口（run / resume / reexport / doctor）
+├── configs/llm.yaml       运行侧配置：服务商、角色绑定、工具参数、资源预算
+├── prompts/               系统提示词（可被磁盘覆盖）
+│   ├── planner.system.md  planner.repair.md  planner.replan.md
+│   ├── worker.system.md   verify.diagnose.md export.dockerfile.md
+│   └── shared/{subagent,compaction}.system.md
+├── internal/
+│   ├── agent/             智能体基类：对话循环、压缩、重试、后台、子智能体、长会话历史
+│   ├── config/            配置加载与角色解析
+│   ├── container/         控制面：compose 编排、镜像加速、快照、回滚、端口映射、回收
+│   ├── contracts/         计划结构 + 物化 + 校验 + StageGraph（DAG 状态机）
+│   ├── exec/              执行原语：容器内/宿主机跑命令 + 断言求值
+│   ├── llm/               模型客户端（OpenAI 兼容协议）
+│   ├── llmlog/            模型调用日志（Client 装饰器 + JSONL 记录器）
+│   ├── planner/           规划器
+│   ├── preflight/         环境自检
+│   ├── prompts/           提示词加载器（内嵌 + 磁盘覆盖）
+│   ├── scheduler/         调度器 + 六个流水线阶段 + 导出翻译 + 使用说明渲染
+│   │   └── templates/     USAGE.md 的两份渲染模板（CVE / 项目部署）
+│   ├── tools/             规划期工具层：文件系统、联网、物料获取、后台执行
+│   └── worker/            执行智能体：容器内 shell + 读落盘日志
+└── testdata/              调试用样例项目
+```
+
+## 模型调用日志
+
+每次调用都会往 `runs/<任务标识>/llm/calls-*.jsonl` 追加一行，记录**本次新增的消息全文 +
+完整上下文的结构摘要 + 完整响应（含未建模字段，如 `reasoning_content`）+ 用量 + 延迟 + 错误分类**。
+`full_request: true` 时额外存完整上下文，可离线回放。
 
 它是在 `llm.Client` 这一层用装饰器截获的，智能体代码完全不感知：
 
@@ -58,261 +316,35 @@ client := llmlog.Wrap(llm.NewOpenAI(opts), recorder, "planner")
 开关与参数在 `configs/llm.yaml` 的 `logging.llm_calls` 下，默认开启、默认脱敏。
 细节见 [`docs/llm-call-log.md`](docs/llm-call-log.md)。
 
-## 目录结构
-
-```
-EnvGear/
-├── cmd/envgear/          命令行入口（plan / doctor）
-├── configs/llm.yaml       运行侧配置：服务商、角色绑定、工具参数
-├── prompts/               系统提示词（整体维护，按需加载，可被磁盘覆盖）
-│   ├── planner.system.md
-│   ├── planner.repair.md
-│   ├── worker.system.md
-│   └── shared/{subagent,compaction}.system.md
-├── internal/
-│   ├── agent/             智能体基类：对话循环、压缩、重试、后台、子智能体、长会话历史
-│   ├── config/            配置加载与角色解析
-│   ├── container/         控制面：compose 编排、镜像加速、快照（docker commit）、回滚、回收
-│   ├── contracts/         计划数据结构 + 物化 + 校验 + StageGraph（DAG 状态机）
-│   ├── exec/              执行原语：容器内/宿主机跑命令 + 断言求值
-│   ├── llm/               模型客户端（OpenAI 兼容协议）
-│   ├── llmlog/            模型调用日志（Client 装饰器 + JSONL 记录器）
-│   ├── planner/           规划器
-│   ├── preflight/         环境自检
-│   ├── prompts/           提示词加载器（内嵌 + 磁盘覆盖）
-│   ├── scheduler/         调度器 + 流水线阶段（planner / prepare / execute）
-│   ├── tools/             规划期工具层：文件系统、联网、物料获取、后台执行
-│   └── worker/            执行智能体：容器内 shell + 读落盘日志
-└── testdata/              调试用样例项目
-```
-
-## 流水线
-
-```
-planner → prepare → execute → verify → export → verify-export
-   ↓         ↓         ↓         ↓        ↓           ↓
- 计划     起容器+挂料   DAG 派发  任务级验收  Dockerfile  导出产物能起来
-                                  （四态）   + compose   且验收仍通过
-```
-
-所有阶段都由 `scheduler` 统一串联：它们只实现 `PipelinePhase` 接口，
-互不调用，也不各自决定何时运行。
-
-### prepare：拓扑准备
-
-1. 跑镜像准备：本地 → 官方 → 加速器（失败时把两次失败原因都报出来）
-2. 生成 compose 文件（网络、容器、端口发布）并 `compose up -d`；随后把物料**复制进容器**
-3. 校验容器在跑 + 跑 `ready_check`
-4. 校验每份物料已就位（`mounts[].check`，在容器内用容器内路径执行）
-
-容器名会带任务前缀（`<project>-<service>`），避免两个任务重名。
-
-### execute：DAG 派发
-
-- 计划里的 `stages` 物化成 **DAG**：补反向边、算稳定拓扑序、维护节点状态
-- **一个容器一个 worker 长会话，同容器串行；跨容器并行**（受 `max_parallel_workers` 约束）
-- 节点就绪 = 直接前驱全部 `passed`/`skipped`（不做传递闭包）
-- 前置检查全过 → 整段 `skipped`，下游照常推进
-- worker 干完 → **内核跑探针**（`sh -lc`，绝对路径）→ 全过才算 `passed`，并 `docker commit` 一个快照
-- 探针失败 → 回滚到最近成功快照 → **换冷重启的 worker**（只带机械事实摘要）→ 重试
-- 同一失败签名连续 3 次 → 停止盲试，直接进入局部重规划
-- 重试耗尽 → **局部重规划**（失败 stage + 下游子图），受 `max_replans` 约束
-
-### worker：容器内执行
-
-- 工具只有三个：`shell`（容器内执行）、`read_log`、`grep_log`
-- 命令**完整输出落盘**到 `workers/<容器>/cmds/cmd-NNN/`，回给模型的只有「退出码 + 头尾摘要 + 全文路径」
-- 长日志不占上下文：模型用 `grep_log` 定位、`read_log` 看指定行区间
-- **长会话**：`agent.Run` 支持传入历史，worker 跨 stage 复用同一份对话
-- 没有联网/物料工具——需要的东西规划期已复制进容器，worker 不该重下源码
-
-### verify：任务级验收（四态）
-
-stage 探针全过只说明**环境可能可用**；只有这里通过才说明**任务达成**。
-
-| 状态 | 判据 | 含义 |
-|---|---|---|
-| `pass` | 断言满足 | 任务达成 |
-| `fail` | 命令跑通了但断言不满足 | 环境不达标 |
-| `invalid` | 退出码 126/127（程序不存在）或验收命令为空 | 验收标准本身有问题 |
-| `inconclusive` | 超时 / 容器不在 / 执行器故障 | 无法判定（会重跑一次） |
-| `skipped` | 环境都没建成 | 没资格跑验收 |
-
-`fail` / `invalid` / `inconclusive` 都会让任务失败并写清原因。
-判定**纯代码**，保证可复现；模型只被允许在非通过时补一段归因说明，**不改变四态**。
-
-### export：翻译成 Dockerfile，并由验证器确认它能起来
-
-翻译只做机械映射，全程不调模型：
-
-| 输入 | 输出 |
-|---|---|
-| 成功的构建命令 | 一条命令一个 `RUN`（见下） |
-| 独立的 `export A=1` | `ENV A=1` |
-| 引用过的物料 | `COPY materials/<x> <to>`（物料复制进构建上下文，产物自包含） |
-| 最后一条后台启动命令 | `CMD`（剥掉 setsid/nohup、去掉重定向与 `&`） |
-| `ready_check` | `HEALTHCHECK` |
-
-三条必须记住的翻译规则：
-
-1. **一条命令一个 RUN，不用 `&&` 合并**。原环境里 worker 每条命令都是独立的 `sh -lc`，
-   shell 状态不跨命令保留；合并成一条 RUN 会让状态意外延续，反而不是忠实复现。
-2. **多行命令要补分隔符再续行**。Dockerfile 只能靠反斜杠续行，而续行会把所有行拼成
-   一行交给 shell——原先的换行分隔就丢了（`set +e` 换行 `run() {...}` 会直接语法错误）。
-   所以渲染时在需要的地方补 `;`。
-2. **按 worker 标注的意图取舍**。每条 container 内命令都带 `kind`（`build` / `probe`）：
-   `probe` 一律不进镜像，`build` 一定进。只有旧配方没有 `kind` 时才退回字面启发式。
-   这比「猜这条 `ps`/`echo`/`tail` 是不是构建步骤」可靠得多——medusa 的配方里
-   131 条 build 阶段命令只有 11 条真正在搭环境，其余全是探测。
-3. **补建隐含目录**。配方只记录成功命令，而一条失败命令可能已经产生有用副作用
-   （实测：`mkdir -p /work && javac ...` 首次失败未记录，随后单独 javac 成功被记录，
-   于是 `/work` 的创建丢了）。所以从 `cd X` 与重定向目标反推目录，统一补一条 `mkdir -p`。
-
-导出后由**验证器**校验：构建 → 启动 → 在**导出环境里再跑一遍任务级验收**。
-构建失败时会做有界修复（最多 4 轮）：定位失败的 RUN → 剔除 → 重建（大多数情况是
-worker 当时的诊断命令，在构建期无法复现）。修复用尽或启动/验收失败则任务停下并报告，
-**不会**留下一个「看起来生成了但跑不起来」的产物。
-
-
-## 关键设计
-
-### 工具层的安全边界
-
-规划期工具**只读外部世界、只写物料暂存区**，没有工具能修改容器或改系统配置。
-即使规划器被网页内容注入，最坏结果也只是「产出一份烂计划」，会被计划校验器拦下。
-
-唯一的例外是兜底 `shell`（见下文），它带有破坏性命令拦截与密钥剥离，并且只约束工作目录，
-不是沙箱——真正的隔离靠执行阶段的容器。
-
-联网工具不做域名白名单，只做地址空间过滤：拒绝回环 / 私有网段 / 链路本地地址（含云元数据端点）
-与非 HTTP/HTTPS 协议。用量由预算控制（工具调用次数、检索次数、抓取字节数），而不是清单。
-
-### 物料：复制进容器，不进卷
-
-物料（`guide.mounts[]`）在容器启动后被 `docker cp` 进去，**不用 compose 卷**。
-
-理由：卷是宿主机目录，不在容器层里——回滚到快照时卷里的改动不会跟着回滚、
-快照拍不到、导出时又得单独把宿主目录塞进构建上下文。三者口径不一致，
-就会出现「看起来回滚了、实际没有」的环境。复制进去之后，物料是容器文件系统的一部分，
-快照 / 回滚 / 导出看到的是同一份东西。
-
-复制进去的物料是**可写的副本**：worker 可以直接在里面 `npm install` / `make` / 改配置。
-宿主上的 `local_path` 永远不受影响；副本被改坏也不怕——重试会回滚到快照，
-容器重建会重新复制一份。
-
-### 资源预算：谁也超不过宿主
-
-计划里的 `cpus` / `memory` 是**规划器按经验写的**，它不知道跑在哪台机器上。
-实测 medusa 那轮要了 6 CPU / 10Gi，而 Docker VM 只有 12 CPU / 7.4Gi——
-内存直接超配，容器被 OOM 杀掉，后续探针全部报 `No such container`。
-
-所以准备阶段会：
-
-1. 用 `docker info` 读宿主可用量（`NCPU` / `MemTotal`，即容器真正能用的量）；
-2. 取 `resource_budget_ratio`（默认 **0.4**）算出预算；
-3. 超出就**按比例压缩**所有容器（保留相对大小），并把「要了多少 / 给了多少」写进日志。
-
-### 物料与「两个路径」
-
-规划器在规划期把物料取到宿主机暂存区，并把实测 `sha256` 写进计划。执行智能体**只认容器内路径**
-（例如 `/src`），永远看不到 URL 与宿主机路径。因此：
-
-- 容器内不出现下载动作，不会因容器网络策略失败；
-- 多容器共用同一份物料，不重复下载；
-- 换物料来源时（tar.gz 换成 deb），只要挂载点不变，计划的 stage 正文可以一字不改。
-
-### 工具装配：一个 Profile 决定要哪些工具组
-
-`tools.Assemble(profile, opts)` 按声明装配，而不是为每个智能体复制一份代码：
-
-```go
-type Profile struct {
-    Name       string
-    FS         bool // fs_list / fs_read / fs_grep
-    Web        bool // web_search / web_fetch
-    Material   bool // download / unpack / git_clone
-    Shell      bool // shell（兜底）
-    Background bool // background_run / background_poll
-    SubAgent   bool // spawn_subagent
-}
-```
-
-规划器用 `tools.ReconProfile`（12 个工具）：只读外部世界 + 把物料取到暂存区。
-将来的 worker 会用执行 profile（容器内 exec、写文件），analyzer 用只读排查 profile。
-
-### 兜底 shell
-
-`shell` 是给所有智能体的最后手段，用于专用工具覆盖不到的边角检查：
-
-- 工作目录限制在项目根内（`SafePath`）
-- 明显破坏性的片段直接拒绝（`rm -rf /`、`mkfs`、`dd of=/dev/…`、`shutdown`、`format c:` 等）
-- 子进程环境里剥离所有 `API_KEY` / `TOKEN` / `SECRET` 类变量，避免被脚本 echo 进日志
-- 有超时与输出上限；超时提示改用 `background_run`
-- Windows 默认用 PowerShell（bash 常指向 WSL，路径会错位成 `/mnt/…`），description 里会告诉模型当前语法
-
-**能力边界要清楚**：它只约束「工作目录」与「命令片段」，**约束不了命令内部写的绝对路径**。
-真正的隔离要靠后续的容器，不要把它当沙箱用。
-
-### 上下文压缩阈值：按模型窗口算，不写死
-
-`agent.max_context_chars: 0`（默认）表示按 provider 的 `context_window_tokens` 自动推算：
-
-```
-阈值字符数 = 窗口 token × 3 字符/token × 70%
-```
-
-128k 窗口 → 约 268,800 字符；1M 窗口 → 约 2,100,000 字符。
-不写死一个数是因为：128k 与 1M 用同一个阈值，前者会在快满时才压缩，后者会在只用了百分之几时就白压一次。
-需要手工压测时再填具体数字覆盖。
-
-### 检索工具：服务商优先，自建兜底
-
-`web_search` 是一个壳，下面挂三种后端，按可用性自动选择：
-
-1. **服务端工具**（`capabilities.web_search.server_tool: true`，目前只有智谱 GLM 形状）：模型在服务端检索，我们看不到过程；
-2. **服务商检索接口**（`tools.retrieval.provider`，例如 DeepSeek 的 `/v1/tools/search`、`/v1/tools/fetch`）：
-   由**我们的代码**执行的函数工具，可控、可计数、可审计，`web_fetch` 优先用它拿 Markdown；
-3. **自建后端**（`web_search.builtin_backend`）+ 本地 HTTP 抓取。
-
-选型理由与两条官方路径的区别见 [`docs/retrieval.md`](docs/retrieval.md)。
-注意 DeepSeek 的模型内检索叫 `deepseek_web_search`，与 GLM 的 `web_search` 形状不兼容，
-所以 DeepSeek 必须保持 `server_tool: false`，改用 `tools.retrieval`。
-
-服务商抓取失败时会自动回退本地抓取，并在输出里写明回退原因；检索不可用只影响单个工具，不会让规划失败。
-
-### 计划的硬约束
-
-计划里不能出现具体命令（只给方向），每个里程碑必须有机器可判定的探针与幂等前置检查，
-执行容器的镜像必须固定 tag。校验器「偏向放手」：只有破坏这些不变量才硬拒绝，
-规模与风格问题只警告。
-
 ## 配置说明
 
-`configs/llm.yaml` 里已经预置三家 OpenAI 兼容服务商：DeepSeek、智谱 GLM、阿里云百炼。
-密钥只通过环境变量读取（`api_key_env`），或命令行 `--api-key` 临时覆盖。
+`configs/llm.yaml` 已预置三家 OpenAI 兼容服务商：DeepSeek、智谱 GLM、阿里云百炼。
+密钥只通过环境变量（`api_key_env`）或命令行 `--api-key` 提供，不落盘。
 
-**每个字段的含义、可选值、默认值与「是否真的生效」，见 [`docs/llm-config.md`](docs/llm-config.md)。**
-
-切换模型示例：
+**每个字段的含义、可选值、默认值与「是否真的生效」见 [`docs/llm-config.md`](docs/llm-config.md)。**
+计划字段见 [`docs/plan-fields.md`](docs/plan-fields.md)，检索选型见 [`docs/retrieval.md`](docs/retrieval.md)。
 
 ```powershell
 $env:GLM_API_KEY = "..."
-go run ./cmd/envgear plan --task "..." --provider glm
+go run ./cmd/envgear run --task "..." --provider glm
 ```
 
 ## 已知边界
 
-- **验收没做差分验证**（`negative_on_image` 只被校验与记录，没有真的起修复版容器对比）。
-- **验收失败不会触发重规划**：`verify` 判 `fail` 就结束任务，交由人决策；
-  只有 worker 侧的重试耗尽才会触发局部重规划。
+- **验收没做自动差分验证**：计划的 `usage.poc.negative` 会给用户一条「修复版必须不触发」的对照命令，
+  `acceptance.negative_on_image` 也会被校验与记录，但验收阶段不会自动起修复版容器去比对。
+- **验收失败不触发重规划**：`verify` 判 `fail` 就结束任务并写清原因，交由人决策；
+  只有 worker 侧重试耗尽才会触发局部重规划。
+- **合成模式的容器是「空壳」**（PID 1 是 `sleep infinity`，服务由 worker 启动，见「prepare」）。
+  机器重启后
+  `docker start` 只会把空壳拉起来，业务进程不会自动恢复。官方模式没有这个问题（镜像自带 entrypoint）。
+- **`USAGE.md` 依赖 planner 写 `usage` 块**：老计划没有该块时不生成说明书（只写一条日志），
+  但仍然会写 `summary.md`；CVE 任务缺 `usage` 会在计划校验时给警告。
+- **导出翻译依赖模型**：模型不可用时导出直接失败（不再有「内核自己拼文本」的兜底路径），
+  这是刻意的——两套翻译器会让产物不可预测。
+- **导出验证对「诊断命令极多」的项目可能不收敛**：构建失败的重译只有 3 轮，
+  用尽后按设计**停止任务**并报告失败原因，不会留下跑不起来的产物。
+- 导出时物料会**整份复制进构建上下文**（自包含的代价）。大仓库（含 `node_modules`）会让
+  `export/` 达到数百 MB，且 Windows 上可能触及路径长度上限。
 - 规划期会把网络失败并入规划失败；补偿是规划无副作用，可整体重试。
-- 服务端原生检索的调用次数由服务商掌控，我们无法精确计数，只能靠整体步数预算间接约束。
 - DuckDuckGo 自带检索是 best-effort，生产环境建议配 SearXNG。
-- **导出验证对「诊断命令极多」的项目可能不收敛**：配方里只保留成功命令，而探索型 worker
-  会产生大量诊断（实测 medusa 的 app 容器有 143 条）。我们已经做了两件事来压制它
-  （纯观测命令过滤、runtime 阶段命令不进镜像），但对于大型 monorepo，构建期仍可能有
-  若干条命令无法复现，靠「剔除 + 重建」的有界修复（`maxExportRepairs`）逐个磨，
-  轮次用尽后按设计**停止任务**并报告失败原因，不会留下跑不起来的产物。
-  真要收敛，下一步应当做的是「按 stage 归并 + 只重放可复现子集」，而不是继续加轮次。
-- 导出时物料会**整份复制进构建上下文**（自包含的代价）。大仓库（含 node_modules）
-  会让 `export/` 目录达到数百 MB 量级，且 Windows 上可能触及路径长度上限。

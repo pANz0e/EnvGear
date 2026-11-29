@@ -536,6 +536,40 @@ func (c *ControlPlane) DownFiles(ctx context.Context, project string, files []st
 	return nil
 }
 
+// PortMap 返回容器内端口 → 宿主机端口的映射。
+//
+// 端口是 compose 起容器时才分配的（host_port=0 表示随机），所以「用户该访问哪个
+// 宿主机地址」只有启动之后才可能知道——规划期永远写不出来，必须由内核回填。
+func (c *ControlPlane) PortMap(ctx context.Context, containerName string) (map[int]int, error) {
+	out, err := run(ctx, c.bin(), "port", containerName)
+	if err != nil {
+		return nil, fmt.Errorf("读取容器 %s 的端口映射失败: %w", containerName, err)
+	}
+	pm := map[int]int{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// 形如：8000/tcp -> 0.0.0.0:36955
+		parts := strings.SplitN(line, "->", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		cPort := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(parts[0]), "/tcp"))
+		hostPart := strings.TrimSpace(parts[1])
+		if i := strings.LastIndex(hostPart, ":"); i >= 0 {
+			hostPart = hostPart[i+1:]
+		}
+		cNum, err1 := strconv.Atoi(strings.TrimSuffix(cPort, "/udp"))
+		hNum, err2 := strconv.Atoi(hostPart)
+		if err1 == nil && err2 == nil {
+			pm[cNum] = hNum
+		}
+	}
+	return pm, nil
+}
+
 // Down 停止并删除本次任务的全部容器与网络。
 func (c *ControlPlane) Down(ctx context.Context, topo Topology) error {
 	path := c.composePath(topo)

@@ -277,6 +277,70 @@
 - 注意 `expect.stdout_matches` 用的是 Go 正则：`^` / `$` 表示整段文本的开头/结尾
   （工具会额外容忍结尾换行），**没有 `(?m)` 就不是按行匹配**。要匹配某一行请用 `grep` 后再断言退出码。
 
+## 使用说明（usage）——这一节是给**人**看的
+
+`acceptance` 是给机器判定的检查（可能在容器内跑、用容器内地址）；`usage` 是给用户的操作手册。
+两者请分别写，不要用 acceptance 代替 usage。
+
+**所有路径与端口一律用容器内视角**：写 `/poc/x.php`、写容器内端口 `8000`。
+宿主机端口是容器启动时才分配的，规划期不可能知道——内核会在渲染时自动回填。
+
+### 两类任务都要给
+
+- `usage.entry.container`：主入口在哪个容器（必须是 `containers` 里的名字）。
+- `usage.entry.path`：容器内路径（`/`、`/admin`、`/poc`…）。
+- `usage.entry.desc`：一句话说明从哪里能看到什么。
+- `usage.notes`（可选）：给用户的注意事项，例如「payload 需要 URL 编码」「首次启动要等 40 秒」。
+
+### 项目部署任务（`project_run`）必须给 `access`
+
+一条 `access` = 「哪个容器、哪个容器内端口、什么路径、看到什么」。至少一条。
+
+```json
+"usage": {
+  "entry": {"container": "web", "path": "/", "desc": "站点首页"},
+  "access": [
+    {"container": "web", "port": 8008, "path": "/", "desc": "前台页面"},
+    {"container": "web", "port": 8008, "path": "/api/v1/posts", "desc": "REST API"}
+  ],
+  "notes": ["管理后台在 /admin，需要先注册管理员"]
+}
+```
+
+`access[].port` **必须**出现在该容器的 `ports` 里（否则用户会去访问一个没发布的端口，计划会被拒）。
+
+### 漏洞复现任务（`cve_repro`）必须给 `poc`
+
+```json
+"usage": {
+  "entry": {"container": "app", "path": "/poc", "desc": "靶场入口脚本目录"},
+  "poc": {
+    "harness": "material:<靶场物料名>",
+    "trigger_http": "GET /cve.php?poc=string:{function name='...'}{/function}",
+    "trigger_cli": "php /poc/cve.php /src/vuln-libs",
+    "expect": "uid=0(root) gid=0(root)",
+    "negative": {
+      "cmd": "php /poc/cve.php /src/patched-libs",
+      "expect": "SMARTY_BLOCKED: Function name contains invalid characters"
+    }
+  },
+  "notes": ["触发 payload 已内联在上面的 URL 里"]
+}
+```
+
+规则：
+
+- `trigger_http` / `trigger_cli` **至少给一个**（能 HTTP 触发就给 URL 形式，纯 CLI 工具就给命令行）。
+- **`trigger_http` 只写「方法 + 路径 + 查询串」，必须是能直接复制粘贴的一行请求**，
+  不要在里面写括号说明、注意事项、"建议编码"之类的散文——那些放 `usage.notes`。
+  实测踩过：写成 `GET /page.php?poc=...
+    （空格编码为 %20…）` 会让用户复制到一条根本跑不通的命令。
+- `trigger_cli` 同理：一条完整可执行命令，不要夹带说明。
+- `harness` 写靶场从哪来：`material:<物料名>`（物料必须已声明）或 `inline`。
+  如果你的靶场是「自己写的入口脚本」，就声明成物料再引用，**不要用 inline 掩盖它**。
+- `negative` 是「修复版必须不触发」的对照命令；要给对照就必须写明 `task.cve.patch_version`。
+- `expect` 写触发成功的**证据特征**（例如 `uid=0(root)`），不要写「返回 200」。
+
 ## 预算
 
 - `max_wall_clock_sec`：整任务墙钟上限（编译重的项目给 1800~3600）。
@@ -354,6 +418,17 @@
                   "expect": {"exit_code": 0, "stdout_matches": "2\\.4\\.49"}}],
        "retries": 3}
     ],
+    "usage": {
+      "entry": {"container": "app", "path": "/", "desc": "靶场入口"},
+      "poc": {
+        "harness": "material:src",
+        "trigger_http": "GET /cve.php?poc=<payload>",
+        "trigger_cli": "php /poc/cve.php /src/vuln-libs",
+        "expect": "uid=0(root)",
+        "negative": {"cmd": "php /poc/cve.php /src/patched-libs", "expect": "BLOCKED"}
+      },
+      "notes": []
+    },
     "acceptance": {
       "kind": "poc", "run_in": "app",
       "cmd": "curl -s --path-as-is 'http://127.0.0.1/cgi-bin/.%2e/.%2e/etc/passwd'",
@@ -378,6 +453,19 @@
 ```
 
 并把 `acceptance` 换成 `kind: "script"` 或 `"health"`。
+
+`project_run` 的 `usage` 换成访问入口形式：
+
+```json
+"usage": {
+  "entry": {"container": "web", "path": "/", "desc": "站点首页"},
+  "access": [
+    {"container": "web", "port": 8008, "path": "/", "desc": "前台"},
+    {"container": "web", "port": 8008, "path": "/api", "desc": "接口"}
+  ],
+  "notes": []
+}
+```
 
 若命中了项目自带的 docker 资产，`deploy` 要换成「官方部署资产优先」一节里的完整块
 （`mode: official` + `compose_file` + `services` + 可选 `test_cmd`），并把 `stages` 置空。
@@ -404,6 +492,7 @@
 - [ ] 找过仓库自带的测试（`package.json scripts` / `go test` / `pytest` / CI workflow），
       能跑就写进 `deploy.test_cmd`；确实没有就留空，没有编造。
 - [ ] 验收打到**用户可见入口**，不是 `/health` 了事，也不是本计划新增的路由。
+- [ ] 写了 `usage`：路径/端口都是**容器内视角**（宿主端口由内核回填）；project_run 有 `access`，cve_repro 有 `poc`。
 - [ ] `stages[].container` 都能在 `containers` 里找到。
 - [ ] 容器镜像都有具体 tag。
 - [ ] `acceptance.expect` 具体（不是只有 `exit_code: 0`）。
