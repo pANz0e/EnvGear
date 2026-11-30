@@ -45,9 +45,73 @@ type exportSpec struct {
 	// Notes 是给模型的边界提示：只描述事实与约束，不描述怎么改命令。
 	Notes []string
 
+	// EntryCmd 是计划里声明的「容器起来后默认执行什么」（容器内视角）。
+	// 没有 runtime 阶段命令时，模型只能靠它产出能常驻的 CMD。
+	EntryCmd string
+
+	// MaterialOnly 表示该容器没有任何 build/runtime 命令——环境完全由物料构成。
+	// 这种情况下仍然要产出 Dockerfile（FROM + COPY 物料 + 常驻 CMD），
+	// 否则用户拿到的是一个没有镜像的环境。
+	MaterialOnly bool
+
+	// HasHealthcheck 在翻译完成后回填：Dockerfile 里是否真的写了 HEALTHCHECK。
+	// 导出 compose 的 depends_on 条件以它为准，而不是以计划里的 ready_check 为准——
+	// 计划有 ready_check 但模型没写 HEALTHCHECK 时，service_healthy 会让 compose 起不来。
+	HasHealthcheck bool
+
 	// LaunchStage 是「启动命令所在的 stage」——只用来推导 compose 的启动顺序，
 	// 不参与 Dockerfile 的任何判断。
 	LaunchStage string
+}
+
+// infraImagePrefixes 是自带常驻入口的镜像前缀。
+//
+// 对这类镜像，Dockerfile 不写 CMD 也能把容器跑起来（继承镜像的），所以导出时允许
+// 「什么都写、直接继承」。其余镜像必须显式给出 CMD——否则镜像起来就退出，
+// 用户拿到的环境等于没有。
+var infraImagePrefixes = []string{
+	"postgres", "mysql", "mariadb", "percona", "redis", "valkey", "mongo",
+	"memcached", "rabbitmq", "elasticsearch", "opensearch", "minio", "kafka",
+	"nats", "clickhouse", "influxdb", "etcd", "zookeeper", "consul",
+}
+
+// inheritsInfraCmd 判断基础镜像是否自带常驻入口（允许不写 CMD）。
+func inheritsInfraCmd(spec *exportSpec) bool {
+	if spec == nil {
+		return false
+	}
+	base := strings.ToLower(spec.Base)
+	// 去掉 registry 前缀与 tag：docker.m.daocloud.io/library/postgres:16 → postgres
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	if i := strings.Index(base, ":"); i >= 0 {
+		base = base[:i]
+	}
+	// 只对「纯物料环境」放宽：有运行命令就必须自己写 CMD，不许赖镜像默认值。
+	if !spec.MaterialOnly {
+		return false
+	}
+	for _, pre := range infraImagePrefixes {
+		if strings.HasPrefix(base, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+// entryCmdOf 取计划里为某个容器声明的「容器默认执行什么」。
+//
+// 只有主入口容器才有 entry.cmd（`usage.entry.container`）。它和运行阶段命令是
+// 互相独立的两个来源：有 runtime 阶段命令时以命令为准（更真实），没有时靠它兜底。
+func entryCmdOf(g *contracts.Guide, container string) string {
+	if g == nil || container == "" {
+		return ""
+	}
+	if g.Usage.Entry.Container != container {
+		return ""
+	}
+	return g.Usage.Entry.Cmd
 }
 
 // exportMaterial 是一份可以 COPY 进镜像的源码物料。
@@ -72,13 +136,14 @@ type exportCommand struct {
 //
 // 这里只做「分类」不做「改写」：kind/phase 决定去留，命令文本一个字都不动。
 func buildExportSpec(c contracts.Container, mounts []contracts.Mount, entries []RecipeEntry,
-	peers []string) *exportSpec {
+	peers []string, entryCmd string) *exportSpec {
 
 	spec := &exportSpec{
 		Container: c.Name,
 		Base:      c.Image,
 		Ports:     append([]int(nil), c.Ports...),
 		Env:       c.Env,
+		EntryCmd:  strings.TrimSpace(entryCmd),
 	}
 
 	// 物料：声明给本容器的都列出来；真正被命令引用过的标记出来。
@@ -152,6 +217,16 @@ func buildExportSpec(c contracts.Container, mounts []contracts.Mount, entries []
 
 	if n := len(spec.Runtime); n > 0 {
 		spec.LaunchStage = spec.Runtime[n-1].Stage
+	}
+
+	// 没有任何 build/runtime 命令：环境 100% 由物料构成。
+	// 这时仍然要产出镜像，所以把所有物料都当成「必须 COPY」——
+	// 没有命令可用来判定引用关系，漏掉任何一份都会得到一个空镜像。
+	spec.MaterialOnly = len(spec.Build) == 0 && len(spec.Runtime) == 0
+	if spec.MaterialOnly {
+		for i := range spec.Materials {
+			spec.Materials[i].Referenced = true
+		}
 	}
 	spec.Workdirs = sortedKeys(workdirs)
 	spec.Notes = boundaryNotes(spec)
@@ -240,6 +315,27 @@ func (s *exportSpec) prompt() string {
 		for i, c := range s.Runtime {
 			fmt.Fprintf(&b, "%d. [%s/%s]\n%s\n\n", i+1, c.Stage, c.Phase, c.Command)
 		}
+	}
+
+	if s.MaterialOnly {
+		b.WriteString("## 这个容器没有任何构建/运行命令\n")
+		b.WriteString("环境内容全部来自上面的物料。请产出**最小镜像**：\n")
+		b.WriteString("- 只需要 `FROM` + 复制物料，不要重放任何检查命令（那些是验证动作，不是构建步骤）。\n")
+		b.WriteString("- `CMD` **必须让容器常驻**：用户要 `docker exec` 进去触发/排查。\n")
+		if s.EntryCmd != "" {
+			fmt.Fprintf(&b, "- 计划声明的入口命令是 `%s`，请以它作为 `CMD`（需要包装就包一层 sh，\n"+
+				"  但必须保持在前台常驻）。\n", s.EntryCmd)
+		} else {
+			b.WriteString("- 计划没有声明入口命令。若基础镜像自带长期运行的入口（数据库/缓存类），\n")
+			b.WriteString("  可以继承并在注释里说明；否则用 `[\"sleep\",\"infinity\"]` 之类保持存活。\n")
+		}
+		b.WriteString("\n")
+	}
+
+	if s.EntryCmd != "" && len(s.Runtime) == 0 {
+		b.WriteString("## 启动方式\n")
+		fmt.Fprintf(&b, "计划声明该容器的入口命令是：`%s`\n", s.EntryCmd)
+		b.WriteString("请把它作为 `CMD`（或包装成前台常驻的形式），让镜像起来就能对外服务。\n\n")
 	}
 
 	b.WriteString("## 边界\n")

@@ -564,6 +564,19 @@ func validateStages(r *Report, g *Guide, containers map[string]bool, mounts map[
 	}
 }
 
+// hasRuntimeStage 判断计划里是否有运行阶段（决定导出能不能拿到启动命令）。
+func hasRuntimeStage(g *Guide) bool {
+	if g == nil {
+		return false
+	}
+	for _, st := range g.Stages {
+		if st.Phase == "runtime" {
+			return true
+		}
+	}
+	return false
+}
+
 // validateUsage 校验「怎么用」块。
 //
 // 它是给用户看的操作手册，所以要求它描述的东西**真的存在**：
@@ -632,6 +645,14 @@ func validateUsage(r *Report, g *Guide, containers map[string]bool, mountNames m
 
 	if g.Task.Kind == "project_run" && len(u.Access) == 0 {
 		r.errf("error", "guide.usage.access", "项目部署任务至少要给一个可访问入口")
+	}
+
+	// 导出要产出能常驻的镜像：CVE 任务必须有一个「启动靶场」的来源，
+	// 否则镜像起来就退出，用户没法复现。
+	if g.Task.Kind == "cve_repro" && !hasRuntimeStage(g) && strings.TrimSpace(u.Entry.Cmd) == "" {
+		r.warnf("guide.usage.entry.cmd",
+			"既没有 phase=runtime 的阶段、也没有 usage.entry.cmd："+
+				"导出的镜像将没有能启动服务的命令（会退化成 sleep 常驻）")
 	}
 }
 

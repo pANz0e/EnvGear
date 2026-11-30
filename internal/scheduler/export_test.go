@@ -30,7 +30,7 @@ func TestBuildExportSpecClassifies(t *testing.T) {
 		specEntry(5, "app", "v4", "runtime", "build", "cd /src && ./bin/app --listen 0.0.0.0:8080"),
 	}
 
-	spec := buildExportSpec(c, mounts, entries, []string{"db"})
+	spec := buildExportSpec(c, mounts, entries, []string{"db"}, "")
 
 	if len(spec.Build) != 1 || !strings.Contains(spec.Build[0].Command, "go build") {
 		t.Errorf("构建命令应只保留 kind=build 且不跨容器的：%+v", spec.Build)
@@ -73,7 +73,7 @@ func TestBuildExportSpecDropsProbes(t *testing.T) {
 		specEntry(2, "app", "v1", "build", "", "apt-get install -y curl"),
 		specEntry(3, "app", "v1", "build", "", "ls -la /etc"),
 	}
-	spec := buildExportSpec(c, nil, entries, nil)
+	spec := buildExportSpec(c, nil, entries, nil, "")
 	if len(spec.Build) != 1 || !strings.Contains(spec.Build[0].Command, "apt-get") {
 		t.Errorf("只应保留真正的构建命令：%+v", spec.Build)
 	}
@@ -87,7 +87,7 @@ func TestBuildExportSpecReportsDependencyDirs(t *testing.T) {
 		specEntry(1, "app", "v1", "build", "build", "mkdir -p /work/app && tar -cf - -C /src . | tar -xf - -C /work/app"),
 		specEntry(2, "app", "v1", "build", "build", "cd /work/app && npm ci"),
 	}
-	spec := buildExportSpec(c, mounts, entries, nil)
+	spec := buildExportSpec(c, mounts, entries, nil, "")
 	joined := strings.Join(spec.DependencyDirs, " ")
 	if !strings.Contains(joined, "/work/app") {
 		t.Errorf("应识别出派生的依赖目录，实际 %v", spec.DependencyDirs)

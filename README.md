@@ -40,6 +40,109 @@ go run ./cmd/envgear reexport --run runs/my-task --phases export,verify-export
 源码 / PoC 的位置**不需要额外参数**：直接写在任务描述里（「源码在 `D:\proj\foo`」「PoC 我放在 `E:\poc.jar`」），
 规划器会自己解析路径、确认存在，再写进计划。
 
+## 构建与交叉编译
+
+### 版本要求
+
+`go.mod` 声明 `go 1.21`，依赖只有 `gopkg.in/yaml.v3`，没有 cgo、没有 build tag。
+
+| 工具链 | 结果 |
+|---|---|
+| **< 1.21** | **直接拒绝**：`go.mod` 的 `go` 指令是硬门槛，1.20 及更早会报 `go.mod file requires go >= 1.21`，连编译都不会开始 |
+| **1.21** | 基线版本（本仓库实测 `go1.21.5`） |
+| **≥ 1.22** | 可以编译，但**语言语义由 `go` 指令决定，不是工具链**。Go 1.22 改了 `for` 循环变量作用域，只要 `go.mod` 还写 `go 1.21`，用 1.23 编译仍按旧语义。想启用新语义必须显式升 `go` 指令——那会连带改变依赖的兼容性与 `go.sum` |
+| 代码实际用到的新特性 | 泛型（`sortedKeys[V any]`）、`strings.Cut`（均为 1.18+），所以语言特性下限是 1.18，但被 `go` 指令抬到了 1.21 |
+
+另外两条与版本相关的坑：
+
+- **`GOTOOLCHAIN`（1.21 起）**：若 `go.mod` 里出现 `toolchain` 指令，`go` 会尝试**自动下载**对应工具链。
+  离线/受限网络下这会失败——固定本机工具链请设 `GOTOOLCHAIN=local`。本仓库没有 `toolchain` 指令。
+- **别用不同版本混跑 `go mod tidy`**：不同 Go 版本 tidy 出的 `go.sum` 可能不同（是否写 `toolchain` 行等）。
+  固定一个工具链重跑并提交，避免互相覆盖。
+
+### 离线构建
+
+只有一个依赖。离线环境先把模块抓下来：
+
+```bash
+go mod download          # 或 go mod vendor 后用 -mod=vendor
+```
+
+### Windows
+
+```powershell
+# 最简
+go build -o envgear.exe ./cmd/envgear
+
+# 发布用：去掉绝对路径、剥离符号表（实测 8.2 MB）
+go build -trimpath -ldflags "-s -w" -o envgear.exe ./cmd/envgear
+
+# 校验
+.\envgear.exe doctor
+```
+
+### Linux
+
+```bash
+# 最简（无 cgo，静态链接）
+CGO_ENABLED=0 go build -o envgear ./cmd/envgear
+
+# 发布用
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o envgear ./cmd/envgear
+
+# 校验
+./envgear doctor
+```
+
+### 交叉编译
+
+没有 cgo，交叉编译不需要额外工具链（实测 Windows 上编出 linux/amd64 二进制，8 MB）：
+
+```powershell
+# 在 Windows 上编 Linux 产物
+$env:CGO_ENABLED = "0"
+$env:GOOS        = "linux"
+$env:GOARCH      = "amd64"
+go build -trimpath -ldflags "-s -w" -o envgear ./cmd/envgear
+```
+
+```bash
+# 在 Linux 上编 Windows 产物
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o envgear.exe ./cmd/envgear
+```
+
+> **交叉编译只解决「能编译」，不解决「能跑」**。这个程序是**宿主机侧的驱动器**：
+> 它调用本机 `docker`，`@control` 阶段的命令在本机执行，兜底 `shell` 在 Windows 上用 PowerShell、
+> 在 Linux 上用 `sh`（`runtime.GOOS` 决定）。所以 linux 二进制只能在 linux 上跑，反之亦然。
+> 另外 `syscall.SIGTERM` 在 Windows 上能编译但不会被投递，Windows 下只有 Ctrl+C（`os.Interrupt`）生效。
+
+### 产物里包含什么
+
+| 内容 | 是否内嵌进二进制 | 说明 |
+|---|---|---|
+| 系统提示词（`prompts/*.md`、`shared/*.md`） | ✅ 是 | 部署时**不需要**带 `prompts/`；放了会覆盖内嵌版本 |
+| `USAGE.md` 的两份模板 | ✅ 是 | 编译期 `go:embed` |
+| `configs/llm.yaml` | ❌ 否 | **运行时必须存在**，或用 `--config` 指向别处 |
+| `docker` CLI + daemon | — | 运行期必需（`doctor` 会检查） |
+
+### 测试
+
+默认不需要 docker：
+
+```bash
+go test ./internal/...
+```
+
+另有一个**真的起容器、打快照、回滚**的用例，默认跳过（它验证的是 `compose + docker commit +
+force-recreate` 这套组合，只读代码无法确认）。需要时显式打开：
+
+```powershell
+$env:ENVGEAR_DOCKER_TEST = "1"
+go test ./internal/container/ -run Live -v
+```
+
+它用 `python:3.11-slim` 起容器，结束会自行清理；镜像走加速器时设 `ENVGEAR_IMAGE_MIRROR`。
+
 ## 产出物
 
 ```

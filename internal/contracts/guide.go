@@ -98,6 +98,13 @@ type UsageEntry struct {
 	Path string `json:"path,omitempty" yaml:"path,omitempty"`
 	// Desc 一句话说明从这个入口能看到什么。
 	Desc string `json:"desc,omitempty" yaml:"desc,omitempty"`
+	// Cmd 是容器起来之后**默认执行**的命令（容器内视角，如
+	// `/usr/local/bin/php -S 0.0.0.0:8000 -t /poc`）。
+	//
+	// 它存在的理由：导出的镜像必须能自己把服务跑起来。如果计划里没有 runtime
+	// 阶段的命令，内核就没有任何「启动命令」可翻译成 CMD，导出的容器会启动即退出
+	// ——CVE 复现就残了。有了这个字段，纯物料环境也能产出能常驻的镜像。
+	Cmd string `json:"cmd,omitempty" yaml:"cmd,omitempty"`
 }
 
 // UsageAccess 是一个可访问的服务入口（项目部署任务）。

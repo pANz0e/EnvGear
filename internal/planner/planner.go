@@ -77,7 +77,7 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 		req.MaxRepair = 0
 	}
 	if req.MaxRepair == 0 {
-		req.MaxRepair = 1
+		req.MaxRepair = 2
 	}
 
 	sourceMode := "unknown"
@@ -153,12 +153,23 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 		res.RunResult.Usage.CompletionTokens += repairAns.Usage.CompletionTokens
 		res.RunResult.Usage.TotalTokens += repairAns.Usage.TotalTokens
 
-		plan, report, parseErr = parseAndCheck(repairAns.Answer)
+		nextPlan, nextReport, nextErr := parseAndCheck(repairAns.Answer)
+		// 修复后解析成功、但结果是个空计划（没有 containers/stages）——这比原来的
+		// 「括号不配平」更糟：它会让校验报出一堆「缺少任务标识」之类的伪问题。
+		// 实测就这么翻过车：模型面对一段 1 万字符的残缺 JSON，干脆回了个 {}。
+		// 这种情况继续当成解析失败，并把「要完整」写进下一轮的错误说明。
+		if nextErr == nil && nextPlan != nil &&
+			len(nextPlan.Guide.Containers) == 0 && len(nextPlan.Guide.Stages) == 0 {
+			nextErr = fmt.Errorf("修复后的输出解析成了空计划（没有 containers / stages）——" +
+				"请重新输出**完整**的计划 JSON，不要省略任何必需字段")
+		}
+		plan, report, parseErr = nextPlan, nextReport, nextErr
 	}
 
 	if parseErr != nil {
-		return res, fmt.Errorf("无法解析计划 JSON（已尝试 %d 次修复）: %w\n原始输出片段:\n%s",
-			res.Repairs, parseErr, snippet(res.RawAnswer, 1200))
+		return res, fmt.Errorf("无法解析计划 JSON（已尝试 %d 次修复）: %w\n"+
+			"常见原因：JSON 不完整（少一个 `}`）、被输出截断、或多段花括号混在一起。\n"+
+			"原始输出片段:\n%s", res.Repairs, parseErr, snippet(res.RawAnswer, 1200))
 	}
 
 	// 用系统实际观测到的统计覆盖模型自报的数字，保证溯源可信。

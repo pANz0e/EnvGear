@@ -226,10 +226,16 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 
 		// 只准备「事实」：哪些命令属于这个容器、物料映射、依赖目录、构建期办不到的命令。
 		// Dockerfile 文本由模型产出，这里不做任何命令改写。
-		spec := buildExportSpec(c, containerMounts, byContainer[c.Name], peersOf(g, c.Name))
-		if len(spec.Build) == 0 && len(spec.Runtime) == 0 {
-			st.Log.Warn("容器没有需要翻译的命令，跳过", "container", c.Name)
-			continue
+		spec := buildExportSpec(c, containerMounts, byContainer[c.Name], peersOf(g, c.Name),
+			entryCmdOf(g, c.Name))
+		// 不跳过任何容器：**项目必须产出 Dockerfile**。
+		//
+		// 即使这个容器一条 build/runtime 命令都没有（环境完全由物料构成），也要
+		// 产出一个最小镜像——FROM + COPY 物料 + 能常驻的 CMD。否则用户拿到的是一个
+		// 「验收通过但没有任何镜像」的环境，CVE 复现就无从重建。
+		if spec.MaterialOnly {
+			st.Log.Info("容器没有构建/运行命令，将产出最小镜像（FROM + 物料 + 常驻 CMD）",
+				"container", c.Name, "materials", len(spec.Materials))
 		}
 		if err := p.writeContainerContext(ctx, st, dir, spec, c, containerMounts, byContainer[c.Name]); err != nil {
 			return err
@@ -784,6 +790,9 @@ func (p *ExportPhase) writeContainerFiles(ctx context.Context, st *RunState, roo
 	}
 	st.Log.Info("Dockerfile 由模型翻译生成",
 		"container", c.Name, "lines", strings.Count(dockerfile, "\n")+1)
+	// 记录镜像里是否真的有 HEALTHCHECK：compose 的 depends_on 条件要据此降级，
+	// 否则会出现「service_healthy 指向一个没有 healthcheck 的容器」而起不来。
+	spec.HasHealthcheck = strings.Contains(strings.ToUpper(dockerfile), "HEALTHCHECK")
 	if err := writeText(filepath.Join(dir, "Dockerfile"), dockerfile); err != nil {
 		return err
 	}
@@ -1032,16 +1041,15 @@ func writeExportCompose(dir, taskID string, g *contracts.Guide, plans []*exportS
 		Networks: map[string]exportNetwork{"env": {Name: netName}},
 	}
 
-	// 哪些服务在镜像里带了 HEALTHCHECK（决定依赖条件能否用 service_healthy）。
+	// 哪些服务在镜像里**真的**带了 HEALTHCHECK——决定依赖条件能否用 service_healthy。
+	//
+	// 这里不能看计划的 ready_check：HEALTHCHECK 是模型按需写进 Dockerfile 的，
+	// 计划里有 ready_check 但模型没写时，service_healthy 会让 compose 直接起不来
+	// （"dependency failed to start: container has no healthcheck configured"）。
 	healthChecked := map[string]bool{}
 	for _, p := range plans {
-		for i := range g.Containers {
-			if g.Containers[i].Name != p.Container {
-				continue
-			}
-			if rc := g.Containers[i].ReadyCheck; rc != nil && strings.TrimSpace(rc.Cmd) != "" {
-				healthChecked[p.Container] = true
-			}
+		if p.HasHealthcheck {
+			healthChecked[p.Container] = true
 		}
 	}
 
@@ -1103,7 +1111,8 @@ func writeExportReadme(dir string, st *RunState, res *ExportResult) error {
 		}
 	}
 	b.WriteString("- 生成方式：把 worker 成功执行过的命令按原顺序翻译成 Dockerfile\n")
-	b.WriteString("- 物料：只 COPY 命令里真正引用过的那些，因此产物是自包含的\n\n")
+	b.WriteString("- 物料：只 COPY 命令里真正引用过的那些，因此产物是自包含的\n")
+	b.WriteString("- 纯物料容器（没有任何构建/运行命令）会产出最小镜像：`FROM` + 复制物料 + 常驻 `CMD`\n\n")
 
 	b.WriteString("## 怎么起\n\n```\ndocker compose -f compose.yaml up -d --build\n```\n\n")
 
@@ -1111,8 +1120,12 @@ func writeExportReadme(dir string, st *RunState, res *ExportResult) error {
 	for _, p := range res.Plans {
 		fmt.Fprintf(&b, "### %s\n\n", p.Container)
 		fmt.Fprintf(&b, "- 基础镜像：`%s`\n", p.Base)
-		fmt.Fprintf(&b, "- 构建命令 %d 条、运行阶段命令 %d 条\n",
-			len(p.Build), len(p.Runtime))
+		if p.MaterialOnly {
+			b.WriteString("- **没有构建/运行命令**：环境完全由物料构成，镜像只做 COPY 与常驻启动\n")
+		} else {
+			fmt.Fprintf(&b, "- 构建命令 %d 条、运行阶段命令 %d 条\n",
+				len(p.Build), len(p.Runtime))
+		}
 		for _, n := range p.Notes {
 			fmt.Fprintf(&b, "  - %s\n", n)
 		}

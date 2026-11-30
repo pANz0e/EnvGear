@@ -162,8 +162,11 @@ func validateDockerfile(text string, spec *exportSpec) error {
 	}
 
 	// 有运行阶段命令时，必须给出容器启动方式。
-	if len(spec.Runtime) > 0 && !strings.Contains(upper, "CMD ") && !strings.Contains(upper, "ENTRYPOINT ") {
-		return fmt.Errorf("缺少 CMD/ENTRYPOINT（容器需要有启动方式；若是数据库/缓存镜像，请显式注释说明继承镜像 CMD）")
+	needsCmd := len(spec.Runtime) > 0 || spec.MaterialOnly
+	if needsCmd && !strings.Contains(upper, "CMD ") && !strings.Contains(upper, "ENTRYPOINT ") &&
+		!inheritsInfraCmd(spec) {
+		return fmt.Errorf("缺少 CMD/ENTRYPOINT：镜像必须有能让容器**常驻**的启动命令" +
+			"（数据库/缓存这类自带入口的镜像可以继承，其它镜像必须显式写）")
 	}
 	return nil
 }
