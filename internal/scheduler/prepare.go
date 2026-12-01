@@ -90,7 +90,7 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 			continue
 		}
 		seenImage[svc.Image] = true
-		if err := cp.EnsureImage(ctx, svc.Image, mirror); err != nil {
+		if err := cp.EnsureImageWithTimeout(ctx, svc.Image, mirror, st.cfg.Tools.Runtime.ImagePullTimeout()); err != nil {
 			return err
 		}
 	}
@@ -525,7 +525,7 @@ func ensureComposeImages(ctx context.Context, st *RunState, cp *container.Contro
 			continue
 		}
 		seen[img] = true
-		if err := cp.EnsureImage(ctx, img, mirror); err != nil {
+		if err := cp.EnsureImageWithTimeout(ctx, img, mirror, st.cfg.Tools.Runtime.ImagePullTimeout()); err != nil {
 			return fmt.Errorf("服务 %s 的镜像 %s 准备失败: %w", name, img, err)
 		}
 	}

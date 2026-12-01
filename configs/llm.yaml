@@ -42,11 +42,15 @@ providers:
 
   - name: bailian
     kind: openai_compatible
-    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    api_key_env: "DASHSCOPE_API_KEY"
-    model: "qwen-plus"
+    # 百炼（阿里云 Model Studio）的 OpenAI 兼容入口。
+    # 专属工作空间会把域名换成本地化地址，形如
+    #   https://ws-<工作空间ID>.<region>.maas.aliyuncs.com/compatible-mode/v1
+    # 两种都支持：同一个 base_url 下同时提供 chat/completions 与 responses。
+    base_url: "https://ws-gtgrml3qi8zymq5l.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    api_key_env: "BAILIAN_API_KEY"
+    model: "deepseek-v4.1-flash"
     timeout_sec: 180
-    context_window_tokens: 131072
+    context_window_tokens: 1000000
     capabilities:
       web_search:
         server_tool: false
@@ -115,6 +119,9 @@ tools:
     rollback_on_retry: true       # stage 重试前先回滚到最近成功快照（从干净状态重来）
     cleanup: keep                 # keep（保留现场便于排查）| remove（任务结束后回收容器与快照）
     image_mirror: "docker.m.daocloud.io"  # 拉取顺序：本地 → 官方 → 加速器
+    # 单次镜像拉取的上限（秒）。docker pull 遇到不通的 registry 不会自己超时，
+    # 没有这个上限整条流水线会静默卡死（实测卡过 15 分钟以上）；超时后继续试加速器。
+    image_pull_timeout_sec: 900
 
 
   # 服务商检索接口（Search / Fetch）。provider 取上面 providers 里的 name。
@@ -128,10 +135,20 @@ tools:
   # 注意：DeepSeek 的模型内检索叫 deepseek_web_search，与本项目的 server_tool
   # 实现形状不同，所以 deepseek 的 capabilities.web_search.server_tool 必须为 false。
   retrieval:
-    provider: "deepseek"        # 空 = 不使用服务商检索接口，回退到 builtin_backend
+    provider: "bailian"         # 空 = 不使用服务商检索接口，回退到 builtin_backend
+    # kind 决定用哪套检索接口，换服务商只改这一行：
+    #   deepseek  → /v1/tools/search + /v1/tools/fetch（DeepSeek 官方）
+    #   responses → OpenAI Responses 内置工具（百炼：web_search + web_extractor）
+    #   auto/空   → 按 provider 名与 base_url 推断（bailian/dashscope/maas → responses）
+    kind: "auto"
+    # model 留空 = 用 provider 的 model；responses 形状必须能解析出模型名。
+    model: ""
     search_count: 8             # 每次检索返回条数（官方范围 1~50）
-    search_need_content: false  # true 时服务端返回正文，会显著增大上下文
-    use_for_fetch: true         # web_fetch 优先用服务商抓取（返回 Markdown），失败回退本地抓取
+    search_need_content: false  # true 时服务端返回正文，会显著增大上下文（仅 deepseek 支持）
+    use_for_fetch: true         # web_fetch 优先用服务商抓取，失败回退本地抓取
+
+  # 自建检索永远作为保底：服务商检索失败/超时/返回空时自动降级到这里。
+  # 想完全禁用保底，把 builtin_backend 设成 none。
 
   web_search:
     builtin_backend: duckduckgo   # searxng | duckduckgo | none

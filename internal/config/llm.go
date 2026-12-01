@@ -208,12 +208,28 @@ type RuntimeCfg struct {
 	// ImageMirror 是镜像加速器前缀（例如 docker.m.daocloud.io）。
 	// 拉取顺序固定为：本地 → 官方 → 加速器；留空则只试本地与官方。
 	ImageMirror string `yaml:"image_mirror"`
+	// ImagePullTimeoutSec 是**单次镜像拉取**的上限（秒，默认 900）。
+	//
+	// 为什么必须有：docker pull 在 registry 不通时不会自己超时，而是长时间挂住
+	// （实测某次 prepare 卡了 15 分钟以上、一个字节都没下）。没有上限时整个任务
+	// 就停在那里，日志只有一行「使用官方 docker 资产启动」，看不出在等什么。
+	// 超时后按既有顺序继续试加速器，把「等不到」变成一条明确错误。
+	ImagePullTimeoutSec int `yaml:"image_pull_timeout_sec"`
 	// VerifyDiagnosis 为 true 时，任务级验收未通过会额外调一次 LLM 写归因说明。
 	// 它只影响报告，不改变四态判定。
 	VerifyDiagnosis *bool `yaml:"verify_diagnosis"`
 }
 
 // RollbackEnabled 返回是否在重试前回滚（未配置时默认开启）。
+
+// ImagePullTimeout 返回单次镜像拉取的上限（默认 900 秒，至少 60 秒）。
+func (r RuntimeCfg) ImagePullTimeout() time.Duration {
+	sec := r.ImagePullTimeoutSec
+	if sec < 60 {
+		sec = 900
+	}
+	return time.Duration(sec) * time.Second
+}
 
 // ReadyTimeout 返回等待容器就绪的上限（默认 120 秒，至少 10 秒）。
 func (r RuntimeCfg) ReadyTimeout() time.Duration {
@@ -285,6 +301,17 @@ type ShellToolCfg struct {
 type RetrievalConfig struct {
 	// Provider 是 providers 里的名字；为空表示不使用服务商检索接口。
 	Provider string `yaml:"provider"`
+	// Kind 是检索后端种类：deepseek | responses | auto | none。
+	//
+	//   deepseek   → /v1/tools/search + /v1/tools/fetch（DeepSeek 官方）
+	//   responses  → OpenAI Responses 内置工具（百炼的 web_search / web_extractor）
+	//   auto/空    → 按 provider 名与 base_url 推断（历史配置默认落在 deepseek）
+	//
+	// 换服务商时只改这一行，不用改代码。
+	Kind string `yaml:"kind"`
+	// Model 是检索时使用的模型名（responses 形状必须给：内置工具绑定在模型上）。
+	// 为空时取 provider 的 model。
+	Model string `yaml:"model"`
 	// SearchCount 是每次检索请求的返回条数。
 	SearchCount int `yaml:"search_count"`
 	// SearchNeedContent 让服务端在结果里附带网页正文。默认关闭：

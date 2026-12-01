@@ -279,12 +279,7 @@ func newHTTPClient(maxRedirects, timeoutSec int) *http.Client {
 //
 // 返回值里的 backendName 会写进计划的 recon_summary，用于解释「这份计划建立在哪条检索通道上」。
 func (s *PlannerPhase) buildRetrievalBackends() (tools.SearchBackend, string, tools.Fetcher) {
-	ret := s.buildRetrievalClient()
-
-	var fetcher tools.Fetcher
-	if ret != nil && s.cfg.Tools.Retrieval.FetchEnabled() {
-		fetcher = ret
-	}
+	ret, retFetcher, _ := s.buildRetrievalClient()
 
 	if s.resolved.NativeWeb {
 		// 服务端工具优先。自建后端只有在 allow_builtin_web_search 时才注册，
@@ -293,43 +288,116 @@ func (s *PlannerPhase) buildRetrievalBackends() (tools.SearchBackend, string, to
 		if s.resolved.BuiltinWeb {
 			backend, _ = s.buildSearchBackend()
 		}
-		return backend, "native", fetcher
+		if ret != nil && backend != nil {
+			// 原生检索在服务商侧，我们看不到过程；这里挂上可审计的后端作为显式通道。
+			backend = ret
+		}
+		return backend, "native", retFetcher
 	}
+
+	// 自建检索（SearXNG / DuckDuckGo）永远作为保底：
+	// 服务商检索挂了、超时了、或干脆返回空，都还能拿到一份结果。
+	var builtin tools.SearchBackend
+	if s.resolved.BuiltinWeb {
+		builtin, _ = s.buildSearchBackend()
+	}
+
 	if ret != nil {
-		return ret, ret.Name(), fetcher
+		backend := tools.WithFallback(ret, builtin)
+		return backend, backendName(backend), retFetcher
 	}
-	if !s.resolved.BuiltinWeb {
-		return nil, "none", fetcher
+	if builtin == nil {
+		return nil, "none", retFetcher
 	}
-	backend, name := s.buildSearchBackend()
-	return backend, name, fetcher
+	return builtin, builtin.Name(), retFetcher
 }
 
-// buildRetrievalClient 按配置构造服务商检索客户端。密钥缺失或 provider 不存在时返回 nil，
-// 让上层自然回退到自建后端——检索能力缺失不该让整次规划失败。
-func (s *PlannerPhase) buildRetrievalClient() *tools.DeepSeekRetrieval {
+// backendName 安全地取后端名（backend 可能为空）。
+func backendName(b tools.SearchBackend) string {
+	if b == nil {
+		return "none"
+	}
+	return b.Name()
+}
+
+// buildRetrievalClient 按配置构造服务商检索客户端。
+//
+// 密钥解析是一次踩过的坑：之前这里直接调 p.ResolveAPIKey()，它只看配置文件与
+// 环境变量，**看不到命令行 --api-key**。于是「用 --api-key 跑任务」时检索会静默
+// 退化成自建后端（实测某次任务里两次 web_search 全部落到 duckduckgo 并超时）。
+// 现在优先用 resolved.APIKey（它已经合并了命令行覆盖），只有在 provider 与当前
+// 角色解析出的 provider 不一致时才回退到配置解析。
+//
+// 检索能力缺失不该让整次规划失败：任何一步失败都返回 nil，由上层回退到自建后端。
+func (s *PlannerPhase) buildRetrievalClient() (tools.SearchBackend, tools.Fetcher, string) {
 	rc := s.cfg.Tools.Retrieval
 	if rc.Provider == "" {
-		return nil
+		return nil, nil, "none"
 	}
 	p, ok := s.cfg.Provider(rc.Provider)
 	if !ok {
 		s.warn("tools.retrieval.provider 指向的 provider 不存在，回退到自建检索", "provider", rc.Provider)
-		return nil
+		return nil, nil, "none"
 	}
-	key, err := p.ResolveAPIKey()
-	if err != nil {
-		s.warn("检索接口缺少可用密钥，回退到自建检索", "provider", p.Name, "err", err)
-		return nil
+
+	key := s.retrievalAPIKey(p)
+	if key == "" {
+		s.warn("检索接口缺少可用密钥，回退到自建检索", "provider", p.Name)
+		return nil, nil, "none"
 	}
-	return &tools.DeepSeekRetrieval{
+
+	model := strings.TrimSpace(rc.Model)
+	if model == "" {
+		model = p.Model
+	}
+	// 命令行的 --model 也要作用于检索：内置工具是绑定在模型上的，
+	// 用 --model 换了模型却仍拿旧模型名检索，会直接报「模型不存在」。
+	if s.resolved != nil && s.resolved.Provider.Name == p.Name && strings.TrimSpace(s.resolved.Model) != "" {
+		model = s.resolved.Model
+	}
+	kind := tools.ResolveKind(rc.Kind, p.Name, p.BaseURL)
+
+	backend, fetcher, err := tools.NewRetriever(tools.RetrievalOptions{
+		Kind:        kind,
+		Provider:    p.Name,
 		BaseURL:     p.BaseURL,
 		APIKey:      key,
-		HTTP:        newHTTPClient(3, 40),
+		Model:       model,
 		Count:       rc.SearchCount,
 		NeedContent: rc.SearchNeedContent,
 		UserAgent:   s.cfg.Tools.WebFetch.UserAgent,
+		HTTP:        newHTTPClient(3, 120),
+	})
+	if err != nil {
+		s.warn("构造检索后端失败，回退到自建检索", "provider", p.Name, "kind", kind, "err", err)
+		return nil, nil, "none"
 	}
+	if backend == nil {
+		return nil, nil, "none"
+	}
+
+	// 抓取是否交给服务商由 use_for_fetch 决定；关掉时 fetcher 为 nil，
+	// FetchTool 会自己回退到本地 HTTP 抓取。
+	var useFetcher tools.Fetcher
+	if rc.FetchEnabled() {
+		useFetcher = fetcher
+	}
+	s.info("检索后端就绪", "kind", kind, "backend", backend.Name(), "model", model, "fetch", useFetcher != nil)
+	return backend, useFetcher, backend.Name()
+}
+
+// retrievalAPIKey 解析检索接口要用的密钥，命令行覆盖优先。
+func (s *PlannerPhase) retrievalAPIKey(p *config.Provider) string {
+	if s.resolved != nil && s.resolved.Provider.Name == p.Name {
+		if k := strings.TrimSpace(s.resolved.APIKey); k != "" {
+			return k
+		}
+	}
+	k, err := p.ResolveAPIKey()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(k)
 }
 
 // buildSearchBackend 选择自带检索后端。
@@ -366,6 +434,13 @@ func (s *PlannerPhase) buildSearchBackend() (tools.SearchBackend, string) {
 		name = "native"
 	}
 	return backend, name
+}
+
+// info 写一条普通日志（PlannerPhase 的日志器可能为空）。
+func (s *PlannerPhase) info(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Info(msg, args...)
+	}
 }
 
 func (s *PlannerPhase) warn(msg string, args ...any) {

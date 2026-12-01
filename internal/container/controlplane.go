@@ -627,16 +627,27 @@ func (c *ControlPlane) Available(ctx context.Context) error {
 // 这样「加速器」只是官方失败后的兜底，而不是唯一入口；
 // 失败时把两次尝试的原因都报出来，便于判断是网络问题还是镜像名写错。
 func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) error {
+	return c.EnsureImageWithTimeout(ctx, image, mirror, 0)
+}
+
+// EnsureImageWithTimeout 与 EnsureImage 相同，但给**单次 pull** 一个硬上限。
+//
+// timeout<=0 时用默认值（15 分钟）。这个上限是必要的：docker pull 遇到不通的
+// registry 会长时间挂住而不报错，没有上限时整条流水线会静默卡死。
+func (c *ControlPlane) EnsureImageWithTimeout(ctx context.Context, image, mirror string, timeout time.Duration) error {
 	if image == "" {
 		return fmt.Errorf("镜像名为空")
 	}
 	if _, err := run(ctx, c.bin(), "image", "inspect", image); err == nil {
 		return nil // 本地已有
 	}
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
 
 	var failures []string
 
-	if _, err := run(ctx, c.bin(), "pull", image); err == nil {
+	if _, err := c.pullWithTimeout(ctx, image, timeout); err == nil {
 		return nil // 官方源拉取成功
 	} else {
 		failures = append(failures, fmt.Sprintf("官方源 %s: %v", image, err))
@@ -648,7 +659,7 @@ func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) er
 	}
 
 	mirrorRef := mirrorImageRef(mirror, image)
-	if _, err := run(ctx, c.bin(), "pull", mirrorRef); err != nil {
+	if _, err := c.pullWithTimeout(ctx, mirrorRef, timeout); err != nil {
 		failures = append(failures, fmt.Sprintf("加速器 %s: %v", mirrorRef, err))
 		return fmt.Errorf("无法获取镜像 %s：%s", image, strings.Join(failures, "；"))
 	}
@@ -658,6 +669,23 @@ func (c *ControlPlane) EnsureImage(ctx context.Context, image, mirror string) er
 		}
 	}
 	return nil
+}
+
+// pullWithTimeout 在独立超时下执行一次 docker pull。
+//
+// 超时后 exec.CommandContext 会杀掉 CLI 进程；真正的下载由 daemon 做，
+// 可能仍在后台继续——但至少这条流水线不会无限期等下去。
+func (c *ControlPlane) pullWithTimeout(ctx context.Context, ref string, timeout time.Duration) (string, error) {
+	pullCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := run(pullCtx, c.bin(), "pull", ref)
+	if err != nil {
+		if pullCtx.Err() == context.DeadlineExceeded {
+			return out, fmt.Errorf("拉取超过 %s 未完成（registry 可能不可达）", timeout.Round(time.Second))
+		}
+		return out, err
+	}
+	return out, nil
 }
 
 // mirrorImageRef 把标准镜像名映射成加速器上的引用。
