@@ -40,21 +40,27 @@ func TestMaterialOnlyContainerStillExports(t *testing.T) {
 
 	spec := buildExportSpec(c, mounts, entries, nil, "")
 
-	if !spec.MaterialOnly {
-		t.Fatalf("没有 build/runtime 命令时应标记 MaterialOnly")
+	if spec.MaterialOnly {
+		t.Fatalf("有命令时不应标记 MaterialOnly")
+	}
+	if !spec.OnlyObservations {
+		t.Fatalf("全是 probe/verify 时应标记 OnlyObservations")
+	}
+	if len(spec.All) != 2 {
+		t.Fatalf("所有成功命令都应保留在 All 里，实际 %d 条", len(spec.All))
 	}
 	if len(spec.Materials) != 2 {
 		t.Fatalf("只应包含本容器的物料，实际 %d 份", len(spec.Materials))
 	}
 	for _, m := range spec.Materials {
 		if !m.Referenced {
-			t.Errorf("MaterialOnly 时所有物料都必须 COPY（%s 被标成未引用）", m.Name)
+			t.Errorf("OnlyObservations 时所有物料都必须 COPY（%s 被标成未引用）", m.Name)
 		}
 	}
 
 	body := spec.prompt()
 	for _, want := range []string{
-		"没有任何构建/运行命令",
+		"有命令，但看起来都是只读观测",
 		"必须让容器常驻", // 不能产出会立即退出的 CMD
 		"sleep",   // 兜底方案要写清楚
 	} {
@@ -98,7 +104,8 @@ func TestSpecPromptWithoutEntryCmd(t *testing.T) {
 
 // 纯物料容器必须写 CMD；只有基础设施镜像允许继承。
 func TestValidateDockerfileRequiresKeepAliveCmd(t *testing.T) {
-	spec := &exportSpec{Container: "app", Base: "php:7.4-cli", MaterialOnly: true}
+	spec := &exportSpec{Container: "app", Base: "php:7.4-cli", MaterialOnly: true,
+		Materials: []exportMaterial{{Name: "poc", To: "/poc", CtxPath: "materials/poc", Referenced: true}}}
 
 	bare := "FROM php:7.4-cli\nCOPY materials/poc /poc\n"
 	if err := validateDockerfile(bare, spec); err == nil {

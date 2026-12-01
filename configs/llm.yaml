@@ -1,4 +1,4 @@
-﻿# 运行侧配置：模型服务商 / 角色绑定 / 工具参数
+# 运行侧配置：模型服务商 / 角色绑定 / 工具参数
 #
 # 密钥只写环境变量名，不要写进本文件。
 #   PowerShell:  $env:DEEPSEEK_API_KEY = "sk-..."
@@ -8,6 +8,20 @@ schema_version: "llm-config/v2"
 # 产物与日志落盘位置（任务级子目录结构固定：planner/ workers/ evidence/ llm/）
 paths:
   output_dir: "runs"
+
+# 调度方式：llm（默认，长会话调度智能体）| pipeline（固定六阶段流水线）
+scheduler:
+  mode: llm
+  max_wall_clock_sec: 7200
+  require_export_verify: true
+
+# 比赛交付：单容器、增量 Dockerfile、answer.zip
+competition:
+  enabled: true         # 本工作区面向比赛；普通 CVE 单容器任务默认打包 answer.zip
+  task_id: ""            # 留空则从任务描述里的 task-XXXX 提取
+  answer_dir: "answer"
+  task_prefix: "task-"
+  zip: true
 
 providers:
   - name: deepseek
@@ -58,30 +72,31 @@ providers:
       long_context: true
 
 roles:
+  scheduler:
+    # 调度器是贯穿整个任务生命周期的长会话智能体。它需要看到阶段结果并做判断，
+    # 所以上下文窗口与步数都要比执行者宽裕。
+    # 现阶段所有角色统一走百炼；没有写 max_steps 时继承 agent.max_steps。
+    provider: bailian
+    allow_native_web_search: false
+    allow_builtin_web_search: false
   planner:
-    provider: deepseek
-    # DeepSeek 官方检索必须走我们显式调用，而不是服务端原生工具。
-    #
-    # 开原生检索时，检索发生在 DeepSeek 侧、结果直接并进同一次 completion，
-    # 我们在 tool_calls 里看不到它，也无法统计「到底查了什么、读了哪一页」。
-    # 实测 medusa 那轮：61 次工具调用里 web_fetch 只有 1 次、web_search 0 次，
-    # 官方部署文档一页都没读——就是原生检索只给了摘要却没落到抓取。
-    # 关掉它之后，模型必须调用我们的 web_search（→ DeepSeek /v1/tools/search），
-    # 再从结果里挑 URL 走 web_fetch（→ DeepSeek /v1/tools/fetch），全程可审计。
+    provider: bailian
+    # 关闭服务端原生检索：让检索走我们显式调用的 web_search / web_fetch，
+    # 这样 tool_calls 里能看到「查了什么、读了哪一页」，而不是只有服务端摘要。
     allow_native_web_search: false
     allow_builtin_web_search: true
-    max_steps: 80
+    max_steps: 120
   worker:
-    provider: deepseek
+    provider: bailian
     allow_native_web_search: false
     allow_builtin_web_search: false
   analyzer:
-    provider: deepseek
+    provider: bailian
     allow_native_web_search: false
     allow_builtin_web_search: false
 
 agent:
-  max_steps: 40
+  max_steps: 120
   # 0 = 按 provider 的 context_window_tokens 自动计算压缩阈值（约 3 字符/token，用 70% 窗口）。
   # 只有需要手工压测时才填具体数字覆盖。
   max_context_chars: 0
@@ -116,6 +131,8 @@ tools:
     stage_max_rounds: 3           # 单个 stage 未写 retries 时的默认重试轮次
     max_replans: 2                # 单个任务内允许的局部重规划次数（0 = 禁止）
     snapshot_after_stage: true    # 每个 stage 成功后 docker commit 一个回滚点
+    snapshot_keep: 1              # 每容器最多保留几个回滚快照（1 = 产生第二个时清理第一个）
+    cleanup_snapshots_on_success: true   # 任务成功后删除全部回滚快照
     rollback_on_retry: true       # stage 重试前先回滚到最近成功快照（从干净状态重来）
     cleanup: keep                 # keep（保留现场便于排查）| remove（任务结束后回收容器与快照）
     image_mirror: "docker.m.daocloud.io"  # 拉取顺序：本地 → 官方 → 加速器

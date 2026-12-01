@@ -485,6 +485,124 @@ func (g *StageGraph) LatestSnapshotIn(container string) string {
 	return last
 }
 
+// PruneSnapshots 对某个容器做「滚动保留」：只保留最近 keep 个快照，
+// 更旧的快照标签被清除并返回，供调用方删除镜像。
+//
+// 语义正是「产生第二个备份时清理第一个」：每成功一个 stage 调一次，
+// keep=1 时永远只保留当前最新的回滚点。
+func (g *StageGraph) PruneSnapshots(container string, keep int) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if keep <= 0 {
+		return nil
+	}
+	var tags []string
+	for _, id := range g.order {
+		n := g.nodes[id]
+		if n == nil || n.Stage.Container != container || n.Snapshot == "" || !n.State.Satisfied() {
+			continue
+		}
+		tags = append(tags, n.Snapshot)
+	}
+	if len(tags) <= keep {
+		return nil
+	}
+	drop := tags[:len(tags)-keep]
+	dropped := map[string]bool{}
+	for _, t := range drop {
+		dropped[t] = true
+	}
+	for _, id := range g.order {
+		n := g.nodes[id]
+		if n == nil || n.Stage.Container != container {
+			continue
+		}
+		if dropped[n.Snapshot] {
+			n.Snapshot = ""
+		}
+	}
+	return drop
+}
+
+// ClearSnapshots 清除所有节点的快照标签，返回被清除的标签（去重、按拓扑序）。
+func (g *StageGraph) ClearSnapshots() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range g.order {
+		n := g.nodes[id]
+		if n == nil || n.Snapshot == "" {
+			continue
+		}
+		if !seen[n.Snapshot] {
+			seen[n.Snapshot] = true
+			out = append(out, n.Snapshot)
+		}
+		n.Snapshot = ""
+	}
+	return out
+}
+
+// RequeueFailed 把失败/阻塞的节点放回待执行，返回被重置的 id（按拓扑序）。
+//
+// 只在调度器明确要求「重试失败检查点」时调用；普通重试不会自动复活
+// 已经判定失败、且下游也被阻塞的子图。
+func (g *StageGraph) RequeueFailed() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []string
+	for _, id := range g.order {
+		n := g.nodes[id]
+		if n == nil {
+			continue
+		}
+		if n.State == NodeFailed || n.State == NodeBlocked {
+			n.State = NodePending
+			n.LastReport = ""
+			n.LastProbes = nil
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// MatchesGuide 判断图是否还是同一份 stage 定义（id、容器、依赖、探针都一致）。
+//
+// 执行阶段在「重跑」时会先看它：同一份计划直接复用图，保留已通过的节点；
+// 计划被重规划替换后再物化新图。
+func (g *StageGraph) MatchesGuide(guide *Guide) bool {
+	if g == nil || guide == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.nodes) != len(guide.Stages) {
+		return false
+	}
+	for _, s := range guide.Stages {
+		n, ok := g.nodes[s.ID]
+		if !ok || n == nil {
+			return false
+		}
+		if n.Stage.Container != s.Container || n.Stage.Phase != s.Phase {
+			return false
+		}
+		if strings.Join(n.Deps, ",") != strings.Join(s.After, ",") {
+			return false
+		}
+		if len(n.Stage.Check) != len(s.Check) {
+			return false
+		}
+		for i := range s.Check {
+			if n.Stage.Check[i].Cmd != s.Check[i].Cmd {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // LatestSnapshot 返回拓扑序里最后一个成功快照（不分容器，仅用于报告）。
 func (g *StageGraph) LatestSnapshot() string {
 	points := g.SnapshotPoints()

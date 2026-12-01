@@ -51,8 +51,15 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 			"compose", st.Plan.Guide.Deploy.ComposeFile)
 		return nil
 	}
-	if st.Export == nil || st.Export.ComposeFile == "" {
+	if st.Export == nil {
 		st.Log.Info("没有导出产物，跳过导出验证")
+		return nil
+	}
+	if st.Export.Single {
+		return p.runSingle(ctx, st)
+	}
+	if st.Export.ComposeFile == "" {
+		st.Log.Info("没有 compose 产物，跳过导出验证")
 		return nil
 	}
 	if st.Control == nil {
@@ -142,6 +149,242 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 		return fmt.Errorf("导出验证失败：%s", res.Failure)
 	}
 	return fmt.Errorf("导出验证失败：修复轮次用尽")
+}
+
+// runSingle 验证「单容器、无 compose」的导出产物。
+//
+// 流程：docker build → 启动容器 → 在容器里跑一次任务级验收。
+// 构建失败或验收失败都会把现象交还给翻译模型重写 Dockerfile，最多 maxExportRepairs 轮。
+func (p *VerifyExportPhase) runSingle(ctx context.Context, st *RunState) error {
+	res := st.Export
+	if len(res.Plans) != 1 {
+		return fmt.Errorf("单容器导出应有 1 个容器，实际 %d 个", len(res.Plans))
+	}
+	if st.Control == nil {
+		return fmt.Errorf("控制面未初始化，无法验证导出产物")
+	}
+	spec := res.Plans[0]
+	tag := projectName(st.Task.ID) + "-export-" + safeName(spec.Container)
+	res.ImageTag = tag
+
+	contextDir := res.Dir
+	dockerfile := filepath.Join(contextDir, "Dockerfile")
+	noNetwork := competitionDelivery(st)
+	timeout := 30 * time.Minute
+	if st.cfg != nil {
+		timeout = st.cfg.Tools.Runtime.ImagePullTimeout()
+		if timeout < 10*time.Minute {
+			timeout = 10 * time.Minute
+		}
+	}
+
+	containerName := ""
+	for attempt := 1; attempt <= maxExportRepairs; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		st.Log.Info("构建单容器导出产物", "attempt", attempt, "image", tag, "no_network", noNetwork)
+		out, err := st.Control.BuildImage(ctx, contextDir, tag, dockerfile, noNetwork, timeout)
+		res.BuildLog = out
+		_ = writeText(filepath.Join(res.Dir, "verify", "build.log"), out)
+		if err != nil {
+			res.Started = false
+			res.Failure = fmt.Sprintf("导出镜像构建失败（第 %d 轮）：%s", attempt, exportFailureSummary(out))
+			if attempt >= maxExportRepairs {
+				break
+			}
+			st.Log.Warn("导出镜像构建失败，请模型修正", "attempt", attempt,
+				"reason", oneLine(exportFailureSummary(out), 200))
+			if rerr := p.repairDockerfile(ctx, st, res, spec, &repairContext{
+				Attempt: attempt,
+				Phase:   "build",
+				Failure: out,
+			}); rerr != nil {
+				st.Log.Warn("模型修正失败，保留原 Dockerfile", "err", rerr)
+				break
+			}
+			continue
+		}
+
+		// 清理可能残留的验证容器，再启动新的。
+		if containerName != "" {
+			_ = st.Control.RemoveContainer(ctx, containerName)
+		}
+		containerName, err = p.startSingleContainer(ctx, st, res, spec, noNetwork)
+		if err != nil {
+			res.Started = false
+			res.Failure = fmt.Sprintf("导出镜像启动失败（第 %d 轮）：%v", attempt, err)
+			if attempt >= maxExportRepairs {
+				break
+			}
+			if rerr := p.repairDockerfile(ctx, st, res, spec, &repairContext{
+				Attempt:  attempt,
+				Phase:    "runtime",
+				Observed: err.Error(),
+			}); rerr != nil {
+				break
+			}
+			continue
+		}
+		res.Started = true
+		res.Failure = ""
+
+		checks := p.runAcceptanceOnExportSingle(ctx, st, res, spec, containerName)
+		res.Checks = checks
+		if len(checks) == 0 || checks[0].Passed {
+			res.Verified = true
+			res.Failure = ""
+			_ = writeExportReadme(res.Dir, st, res)
+			st.Log.Info("单容器导出验证通过：能构建、能启动、验收在导出环境里同样通过",
+				"dir", res.Dir, "image", tag)
+			_ = st.Control.RemoveContainer(ctx, containerName)
+			return nil
+		}
+
+		res.Failure = "导出镜像能启动，但任务级验收未通过"
+		if len(checks) > 0 {
+			res.Failure += "：" + checks[0].Reason
+		}
+		st.Log.Warn("导出环境里的验收未通过", "attempt", attempt,
+			"reason", oneLine(probeSummary(checks), 200))
+		if attempt >= maxExportRepairs {
+			break
+		}
+		if rerr := p.repairDockerfile(ctx, st, res, spec, &repairContext{
+			Attempt:  attempt,
+			Phase:    "runtime",
+			Observed: probeSummary(checks),
+		}); rerr != nil {
+			break
+		}
+	}
+
+	_ = writeExportReadme(res.Dir, st, res)
+	return fmt.Errorf("导出验证失败：%s", res.Failure)
+}
+
+// repairDockerfile 把失败现象（构建失败或验收失败）交还给翻译模型重写。
+func (p *VerifyExportPhase) repairDockerfile(ctx context.Context, st *RunState,
+	res *ExportResult, spec *exportSpec, repair *repairContext) error {
+	if spec == nil {
+		return fmt.Errorf("没有容器事实可修正")
+	}
+	prev, _ := os.ReadFile(filepath.Join(res.Dir, "Dockerfile"))
+	repair.Previous = string(prev)
+	text, err := newTranslator(p.cfg, p.resolved, p.prompts).translate(ctx, st, spec, repair)
+	if err != nil {
+		return err
+	}
+	if err := writeText(filepath.Join(res.Dir, "Dockerfile"), text); err != nil {
+		return err
+	}
+	spec.HasHealthcheck = strings.Contains(strings.ToUpper(text), "HEALTHCHECK")
+	st.Log.Info("Dockerfile 已由模型修正", "attempt", repair.Attempt, "phase", repair.Phase)
+	return nil
+}
+
+// startSingleContainer 启动单容器导出产物，并返回实际容器名。
+func (p *VerifyExportPhase) startSingleContainer(ctx context.Context, st *RunState,
+	res *ExportResult, spec *exportSpec, noNetwork bool) (string, error) {
+
+	name := exportContainerName(st, spec.Container)
+	c := p.containerOf(st, spec.Container)
+	runSpec := container.RunSpec{
+		Name:      name,
+		Image:     res.ImageTag,
+		NoNetwork: noNetwork,
+	}
+	if c != nil {
+		runSpec.WorkDir = c.Workdir
+		runSpec.Env = c.Env
+	}
+	// 只挂载「外部提供」的物料：其余物料应当已经 COPY 进镜像，
+	// 不挂载才能真实验证 Dockerfile 是否把它们带进去了。
+	for _, m := range st.Plan.Guide.Mounts {
+		if m.Container != spec.Container || !m.External || m.LocalPath == "" || m.To == "" {
+			continue
+		}
+		runSpec.Mounts = append(runSpec.Mounts, container.BindMount{
+			HostPath:      m.LocalPath,
+			ContainerPath: m.To,
+			ReadOnly:      true,
+		})
+	}
+
+	if err := st.Control.RunDetached(ctx, runSpec); err != nil {
+		return "", err
+	}
+	if st.Control.WaitRunning(ctx, name, 20*time.Second) {
+		return name, nil
+	}
+
+	// 镜像是「跑完就退出」也没关系：它可能已经干净退出（退出码 0）。
+	if code, ok := st.Control.ExitCode(ctx, name); ok && code == 0 {
+		st.Log.Warn("导出镜像启动后立即退出（退出码 0），改用常驻 shell 验证环境内容",
+			"container", name)
+		_ = st.Control.RemoveContainer(ctx, name)
+		runSpec.Entrypoint = []string{"/bin/sh", "-c"}
+		runSpec.Command = []string{"sleep infinity"}
+		if err := st.Control.RunDetached(ctx, runSpec); err != nil {
+			return "", err
+		}
+		if st.Control.WaitRunning(ctx, name, 20*time.Second) {
+			return name, nil
+		}
+	}
+
+	logs := st.Control.Logs(ctx, name, 30)
+	_ = st.Control.RemoveContainer(ctx, name)
+	return "", fmt.Errorf("容器没有保持运行。docker logs 末尾:\n%s", logs)
+}
+
+// containerOf 在计划里找逻辑容器。
+func (p *VerifyExportPhase) containerOf(st *RunState, name string) *contracts.Container {
+	if st == nil || st.Plan == nil {
+		return nil
+	}
+	for i := range st.Plan.Guide.Containers {
+		if st.Plan.Guide.Containers[i].Name == name {
+			return &st.Plan.Guide.Containers[i]
+		}
+	}
+	return nil
+}
+
+// runAcceptanceOnExportSingle 在单容器导出环境里跑任务级验收。
+func (p *VerifyExportPhase) runAcceptanceOnExportSingle(ctx context.Context, st *RunState,
+	res *ExportResult, spec *exportSpec, containerName string) []contracts.ProbeResult {
+
+	if st.Plan == nil {
+		return nil
+	}
+	acc := st.Plan.Guide.Acceptance
+	if strings.TrimSpace(acc.Cmd) == "" {
+		return nil
+	}
+
+	probe := contracts.Probe{Cmd: acc.Cmd, Expect: acc.Expect}
+	dir := filepath.Join(res.Dir, "verify", "acceptance")
+	deadline := time.Now().Add(exportReadyWait)
+	var last []contracts.ProbeResult
+	for {
+		var ok bool
+		ok, last = runProbeSetOn(ctx, st, containerName, "export:"+spec.Container,
+			[]contracts.Probe{probe}, dir, probeTimeout(st))
+		if ok {
+			return last
+		}
+		if time.Now().After(deadline) {
+			return last
+		}
+		st.Log.Info("导出环境尚未就绪，稍后重试验收",
+			"cmd", oneLine(acc.Cmd, 120), "reason", oneLine(probeSummary(last), 120))
+		select {
+		case <-time.After(10 * time.Second):
+		case <-ctx.Done():
+			return last
+		}
+	}
 }
 
 // waitExportedRunning 等待导出产物「跑起来」。

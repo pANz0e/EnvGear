@@ -27,10 +27,12 @@
 
 | 字段 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
-| `schema_version` | string | 否 | 无 | 仅作标识，当前取值 `llm-config/v1`；代码不校验它 |
+| `schema_version` | string | 否 | 无 | 仅作标识，当前取值 `llm-config/v2`；代码不校验它 |
 | `providers` | 数组 | **是** | — | 至少一个模型服务商，见 §2 |
 | `roles` | 映射 | 建议 | — | 角色 → 服务商绑定，见 §3 |
 | `agent` | 对象 | 否 | 见 §4 | 智能体基类的默认参数 |
+| `scheduler` | 对象 | 否 | 见 §3.1 | 调度方式与墙钟预算 |
+| `competition` | 对象 | 否 | 见 §3.2 | 比赛交付（answer.zip） |
 | `tools` | 对象 | 否 | 见 §5 | 工具层参数 |
 | `logging` | 对象 | 否 | 见 §6 | 模型调用日志 |
 
@@ -107,8 +109,9 @@ roles:
     max_steps: 32
 ```
 
-键名是角色名；**当前只有 `planner` 会被实际解析**（`worker` / `analyzer` 预留给后续阶段）。
-缺少被使用的角色时，`Resolve` 直接报错。
+键名是角色名；**当前实际解析 `scheduler` / `planner` / `worker`**。
+`scheduler` 缺失时会退回 `planner` 的解析结果；`worker` 缺失时执行阶段会失败。
+`pipeline` 调度模式下不需要调度器模型。
 
 | 字段 | 类型 | 必填 | 默认 | 生效 | 说明 |
 |---|---|---|---|---|---|
@@ -132,6 +135,38 @@ roles:
 前两级都不可用时，`web_search` 仍会注册，但调用会返回「检索后端不可用」的明确说明。
 
 ---
+
+### 3.1 `scheduler` —— 调度方式
+
+```yaml
+scheduler:
+  mode: llm                 # llm（默认）| pipeline
+  max_wall_clock_sec: 7200
+  require_export_verify: true
+```
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `mode` | `llm` | `llm` 用长会话调度智能体；`pipeline` 固定六阶段顺序 |
+| `max_wall_clock_sec` | `7200` | 调度会话墙钟上限；阶段工具另按计划预算执行 |
+| `require_export_verify` | `true` | `finish(success)` 前必须有通过的导出验证；关掉会允许只凭运行期验收成功 |
+
+调度器角色还需要 `roles.scheduler`（provider / model / max_steps）。
+
+### 3.2 `competition` —— 比赛交付
+
+```yaml
+competition:
+  enabled: true            # 本工作区默认开启
+  task_id: ""               # 留空则从任务描述里的 task-XXXX 提取
+  answer_dir: "answer"
+  task_prefix: "task-"
+  zip: true
+```
+
+启用后，最终验证通过会生成 `answer/task-XXXX/{environment,trace,notes.md}` 与 `answer.zip`。
+只有「CVE 复现 + 单容器」任务会打包；项目运行或多容器任务会跳过并写日志，
+不会让任务失败。
 
 ## 4. `agent` —— 智能体基类默认参数
 
@@ -179,6 +214,27 @@ agent:
 | 字段 | 类型 | 默认 | 生效 | 说明 |
 |---|---|---|---|---|
 | `allow_shell_tools` | bool | `false` | ✅ | 总开关：控制 `git_clone` 与 `shell` 是否注册。设为 `false` 这两个工具彻底消失 |
+
+### 5.0 `tools.runtime` —— 执行期参数
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `shell_timeout_sec` | int | `600` | worker 容器内单条命令超时 |
+| `shell_summary_bytes` | int | `4000` | 回给 worker 的输出摘要上限；完整输出落盘 |
+| `probe_timeout_sec` | int | `60` | 单条检查点探针 / 验收命令超时 |
+| `ready_timeout_sec` | int | `120` | 等待容器就绪上限 |
+| `max_parallel_workers` | int | `4` | 同时执行的容器数上限 |
+| `stage_max_rounds` | int | `3` | 检查点未写 `retries` 时的默认轮次 |
+| `max_replans` | int | `2` | 单任务允许的局部重规划次数 |
+| `snapshot_after_stage` | bool | `true` | 每个检查点成功后 `docker commit` 一个回滚点 |
+| `snapshot_keep` | int | `1` | 每容器最多保留几个快照；产生第二个时清理第一个 |
+| `cleanup_snapshots_on_success` | bool | `true` | 任务成功交付后删除全部回滚快照 |
+| `rollback_on_retry` | bool | `true` | 检查点重试前回滚到最近成功快照 |
+| `cleanup` | string | `keep` | `keep` 保留现场 / `remove` 任务结束回收容器与快照 |
+| `resource_budget_ratio` | float | `0.4` | 容器资源总量占宿主可用量的比例上限 |
+| `image_mirror` | string | 空 | 镜像加速器前缀；拉取顺序：本地 → 官方 → 加速器 |
+| `image_pull_timeout_sec` | int | `900` | 单次镜像拉取上限 |
+| `verify_diagnosis` | bool | `true` | 验收未通过时是否调一次 LLM 写归因（不改变判定） |
 
 ### 5.1 `tools.retrieval` —— 服务商检索接口
 

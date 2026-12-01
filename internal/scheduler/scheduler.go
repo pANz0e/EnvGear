@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"envgear/internal/agent"
@@ -133,21 +134,25 @@ type PipelinePhase interface {
 
 // Options 是调度器构造参数。
 type Options struct {
-	Config         *config.File
-	Resolved       *config.Resolved
-	Prompts        *prompts.Loader
-	Logger         *slog.Logger
-	OutDir         string
-	ConfigPath     string
-	PromptsDir     string
-	SkipChecks     bool
-	RequireRuntime bool
+	Config   *config.File
+	Resolved *config.Resolved
+	// SchedulerResolved 是「调度器」角色解析后的配置。为 nil 时退回 Resolved。
+	SchedulerResolved *config.Resolved
+	Prompts           *prompts.Loader
+	Logger            *slog.Logger
+	OutDir            string
+	ConfigPath        string
+	PromptsDir        string
+	SkipChecks        bool
+	RequireRuntime    bool
 	// Cleanup 为 true 时任务结束（成功或失败）都回收容器与快照镜像。
 	Cleanup bool
 	// PlanFile 非空时跳过规划，直接从磁盘加载计划（便于反复调执行阶段）。
 	PlanFile string
 	// MaxWallClockSec 非 0 时覆盖计划里的任务墙钟（秒）。
 	MaxWallClockSec int
+	// SchedulerMode 非空时覆盖配置里的 scheduler.mode（llm | pipeline）。
+	SchedulerMode string
 }
 
 // Scheduler 是调度器。
@@ -297,6 +302,13 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 
 	// ---- 流水线 ----
+	// 两种调度方式共用同一套阶段实现：
+	//   llm      —— 由长会话调度智能体决定何时调用哪个阶段（默认）
+	//   pipeline —— 固定的六阶段顺序（调试、无模型时的降级）
+	if s.useLLMScheduler() {
+		return s.runOrchestrated(ctx, state)
+	}
+
 	logger.Info("开始流水线", "stages", s.phaseNames())
 	start := time.Now()
 	for _, st := range s.phases {
@@ -319,12 +331,76 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 	logger.Info("流水线结束", "总耗时", time.Since(start).Round(time.Millisecond))
 
+	s.cleanupSnapshotsOnSuccess(ctx, state)
+	if s.opts.Config != nil && s.opts.Config.Competition.EnabledValue() {
+		if err := TryWriteAnswerPackage(state); err != nil {
+			logger.Error("生成比赛交付包失败", "err", err)
+			return state, err
+		}
+	}
 	WriteUsage(state)
 	if err := WriteReport(state); err != nil {
 		logger.Warn("写汇总报告失败", "err", err)
 	}
 	s.cleanupContainer(ctx, state, logger)
 	return state, nil
+}
+
+// cleanupSnapshotsOnSuccess 在任务成功后删除全部回滚快照（可配置关闭）。
+func (s *Scheduler) cleanupSnapshotsOnSuccess(ctx context.Context, st *RunState) {
+	if st == nil || s.opts.Config == nil {
+		return
+	}
+	if !s.opts.Config.Tools.Runtime.CleanupSnapshotsOnSuccessEnabled() {
+		return
+	}
+	for _, ph := range s.phases {
+		if e, ok := ph.(*ExecutePhase); ok {
+			e.CleanupSnapshots(ctx, st)
+			return
+		}
+	}
+}
+
+// useLLMScheduler 判断本次是否走 LLM 调度。
+func (s *Scheduler) useLLMScheduler() bool {
+	// --plan 是「跳过规划、反复调执行/导出」的调试入口，保留固定流水线语义。
+	if s.opts.PlanFile != "" {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(s.opts.SchedulerMode))
+	if mode == "" && s.opts.Config != nil {
+		mode = s.opts.Config.Scheduler.SchedulerMode()
+	}
+	return mode != "pipeline" && mode != "fixed"
+}
+
+// runOrchestrated 用一个长会话调度智能体跑完整任务。
+func (s *Scheduler) runOrchestrated(ctx context.Context, st *RunState) (*RunState, error) {
+	logger := st.Log
+	logger.Info("使用 LLM 调度器（上下文贯穿整个任务生命周期）")
+	orch, err := newOrchestrator(s, st)
+	if err != nil {
+		SaveRunState(st, "scheduler(failed)")
+		_ = WriteReport(st)
+		s.cleanupContainer(ctx, st, logger)
+		return st, err
+	}
+	runErr := orch.Run(ctx, nil, false)
+	if runErr != nil {
+		SaveRunState(st, "scheduler(failed)")
+	} else {
+		SaveRunState(st, "scheduler(done)")
+	}
+	WriteUsage(st)
+	_ = WriteReport(st)
+	s.cleanupContainer(ctx, st, logger)
+	if runErr != nil {
+		logger.Error("任务未达成", "err", runErr)
+		return st, runErr
+	}
+	logger.Info("任务完成（调度器结论：success）")
+	return st, nil
 }
 
 // cleanupContainer 按需回收容器与快照镜像。
@@ -360,6 +436,30 @@ func (s *Scheduler) cleanupContainer(ctx context.Context, st *RunState, logger *
 		} else {
 			logger.Info("快照镜像已删除", "count", len(tags))
 		}
+	}
+}
+
+// attachLLMLog 给已从磁盘恢复的 RunState 补上模型调用记录器。
+//
+// Run 路径在启动时就建好了记录器；Resume / reexport 是从磁盘恢复的，
+// 如果不补，worker / 导出 / 调度器的模型调用都不会落盘——这正是之前
+// 「日志里只有 planner 调用」的原因。
+func (s *Scheduler) attachLLMLog(st *RunState) func() {
+	if st == nil || st.LLMLog != nil || st.OutDir == "" {
+		return func() {}
+	}
+	rec := s.openLLMLog(st.OutDir, st.Log)
+	st.LLMLog = rec
+	return func() {
+		if rec == nil {
+			return
+		}
+		if calls, werr, last := rec.Stats(); werr > 0 {
+			st.Log.Warn("llm 调用日志有写入失败", "calls", calls, "write_errors", werr, "last_error", last)
+		} else {
+			st.Log.Info("llm 调用日志已记录", "calls", calls, "dir", rec.Dir())
+		}
+		_ = rec.Close()
 	}
 }
 

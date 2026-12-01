@@ -1,7 +1,7 @@
-﻿# 计划（plan.yaml / plan.json）字段说明 —— schema v2
+# 计划（plan.yaml / plan.json）字段说明 —— schema v2
 
 本文档描述**当前**计划格式。v2 相对 v1 做了一次大修剪：
-删掉所有「声明了但没人读」的字段，把「给人看的备注」和「内核要读的契约」分到不同层级，
+删掉所有「声明了但没人读」的字段，把「给人看的备注」和「系统要读的契约」分到不同层级，
 并把漏洞复现与项目运行两类任务拆成互斥子块。
 
 - 契约版本：`guide/v2`（`guide.version` 字段）
@@ -14,7 +14,7 @@
 
 ## 1. 顶层：计划元信息（Plan）
 
-这一层是「计划的信封 + 给人看的备注」，**内核不据此改行为**（除了 `decision`）。
+这一层是「计划的信封 + 给人看的备注」，**系统不据此改行为**（除了 `decision`）。
 
 | 字段 | 类型 | 必填 | 状态 | 说明 |
 |---|---|---|---|---|
@@ -34,7 +34,7 @@
 
 ---
 
-## 2. `guide`（内核消费的契约）
+## 2. `guide`（系统消费的契约）
 
 ```yaml
 guide:
@@ -55,6 +55,8 @@ guide:
 | `id` | ✅ | 任务标识（空则回填 `plan.task_id`） |
 | `kind` | ✅🔍 | `cve_repro` / `project_run`。决定填哪个互斥块，填错硬拒 |
 | `summary` | 📋 | 一句话摘要 |
+| `frozen_paths[]` | ✅🔍 | 题目规定不能改的绝对路径（比赛常见 `/app`）。导出时拒绝写入这些路径的 Dockerfile 指令 |
+| `submission` | 📋 | 交付形态；`incremental_dockerfile` 表示比赛要求的增量 Dockerfile |
 | `cve` | ✅ | **仅 `kind: cve_repro`**，与 `project` 互斥 |
 | `project` | ✅ | **仅 `kind: project_run`**，与 `cve` 互斥 |
 
@@ -106,6 +108,7 @@ v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容�
 | `readonly` | ❌ | 保留字段，**不影响容器内权限**。物料是副本，默认可写 |
 | `sha256` | 📋 | 外部取得的物料应给实测值（缺失只告警） |
 | `origin` | ✅ | `user`（用户提供）或 `fetched`（规划期取得）。空则按有无 sha256 推断 |
+| `external` | ✅ | 运行时由外部提供（例如判分器只读挂载的官方 PoC）。**不 COPY 进镜像**，导出验证时只读挂载 |
 | `check` | ✅ | 挂载后在容器内执行的校验（用容器内路径），失败则准备阶段失败 |
 
 > 关于「用户提供源码」：`origin: "user"` + `local_path` 指向用户目录。
@@ -129,7 +132,7 @@ v1 的 `materials` + `expose` 合并成一条。同一份物料挂给多个容�
 | `goal` | ✅ | 要达成的可观测状态，写进 worker 派发消息 |
 | `pin` | ✅🔍 | `{package, version, from}`；`from: material:<名>` 会校验物料存在 |
 | `pre_check` | ✅ | **必须存在**（可为空数组）。全过则整段 `skipped`；缺失会硬拒（否则重试不安全） |
-| `hint` | ✅ | 给 worker 的自然语言方向（不是命令） |
+| `hint` | ✅ | 给执行者的操作指南；**可以写具体命令、路径、预期现象**，不是只能写空泛方向 |
 | `must_not` | ✅ | 禁止事项，写进 worker 派发消息 |
 | `phase` | ✅ | `build` / `runtime` / `verify`。**决定导出时命令落到 Dockerfile 的哪一段** |
 | `check` | ✅ | 探针，至少一条，全部通过才算达成 |

@@ -116,6 +116,8 @@ func loadRecipe(path string) (*Recipe, error) {
 
 // RunPhases 按名字跑指定的流水线阶段（用于调试单个阶段）。
 func (s *Scheduler) RunPhases(ctx context.Context, st *RunState, names ...string) error {
+	closeLog := s.attachLLMLog(st)
+	defer closeLog()
 	want := map[string]bool{}
 	for _, n := range names {
 		want[n] = true
@@ -130,6 +132,12 @@ func (s *Scheduler) RunPhases(ctx context.Context, st *RunState, names ...string
 			return fmt.Errorf("阶段 %s 失败: %w", ph.Name(), err)
 		}
 		st.Log.Info("阶段完成", "stage", ph.Name(), "耗时", time.Since(start).Round(time.Millisecond))
+	}
+	if s.opts.Config != nil && s.opts.Config.Competition.EnabledValue() &&
+		st.Export != nil && st.Export.Verified {
+		if err := TryWriteAnswerPackage(st); err != nil {
+			return fmt.Errorf("生成比赛交付包失败: %w", err)
+		}
 	}
 	return nil
 }

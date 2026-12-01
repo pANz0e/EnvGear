@@ -104,6 +104,14 @@ func Normalize(p *Plan) {
 	if p.TaskID == "" {
 		p.TaskID = g.Task.ID
 	}
+	if g.Task.Submission == "" && g.Task.Kind == "cve_repro" {
+		// CVE 复现的交付物就是一个从基础镜像开始的增量 Dockerfile。
+		g.Task.Submission = "incremental_dockerfile"
+	}
+	if g.Task.FrozenPaths == nil {
+		g.Task.FrozenPaths = []string{}
+	}
+	g.Task.FrozenPaths = dedupeTrimPaths(g.Task.FrozenPaths)
 	if p.Recon.SearchBackend == "" {
 		p.Recon.SearchBackend = "none"
 	}
@@ -159,6 +167,22 @@ func Normalize(p *Plan) {
 			s.MustNot = []string{}
 		}
 	}
+}
+
+// dedupeTrimPaths 去掉空白、重复与非绝对路径。
+func dedupeTrimPaths(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		p = strings.TrimSpace(p)
+		if p == "" || !strings.HasPrefix(p, "/") || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // -----------------------------------------------------------------------------
@@ -398,6 +422,16 @@ func validateTask(r *Report, g *Guide, mountNames map[string]bool) {
 	}
 	if strings.TrimSpace(t.Summary) == "" {
 		r.warnf("guide.task.summary", "建议写一句任务摘要，报告里会显示")
+	}
+	for i, p := range t.FrozenPaths {
+		if !strings.HasPrefix(p, "/") {
+			r.errf("error", fmt.Sprintf("guide.task.frozen_paths[%d]", i), "冻结路径必须是绝对路径: %q", p)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(t.Submission)) {
+	case "", "incremental_dockerfile", "dockerfile":
+	default:
+		r.warnf("guide.task.submission", "未知的交付形态: %q（按普通交付处理）", t.Submission)
 	}
 
 	switch t.Kind {

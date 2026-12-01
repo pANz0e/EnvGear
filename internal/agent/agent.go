@@ -46,7 +46,13 @@ type Options struct {
 	NativeWebSearch bool
 	// MaxWallClock 是整次会话的墙钟预算，超时后强制收尾。0 表示不限制。
 	MaxWallClock time.Duration
-	Logger       *slog.Logger
+	// FinalInstruction 是步数/墙钟耗尽时追加给模型的收尾指令。
+	// 为空时使用通用文案；规划器会用它强制模型输出计划 JSON。
+	FinalInstruction string
+	Logger           *slog.Logger
+	// OnRequest 在每次真正发请求前被调用，拿到的是**即将发送的完整消息列表**。
+	// 调度器用它把长会话上下文逐步落盘；默认 nil 表示不记录。
+	OnRequest func(msgs []llm.Message)
 }
 
 // Input 是一次运行输入。
@@ -155,6 +161,22 @@ func New(opts Options) (*Agent, error) {
 
 // Registry 返回工具注册表，便于调用方检查。
 func (a *Agent) Registry() *tools.Registry { return a.reg }
+
+// WithoutTools 复制一个「没有工具」的会话，用于强制模型直接输出结构化结果。
+//
+// 典型用途：规划器的修复轮。上一次输出不是合法 JSON 时，再给它工具只会让它
+// 继续探索（实测：修复轮又跑了 10 分钟工具调用，仍然没有产出计划）。
+// 这里把工具面清空、步数压到 1，逼它只输出 JSON。
+func (a *Agent) WithoutTools() (*Agent, error) {
+	opts := a.opts
+	opts.Name = a.opts.Name + "/no-tools"
+	opts.Registry = tools.NewRegistry()
+	opts.MaxSteps = 1
+	opts.ParallelTools = false
+	opts.NativeWebSearch = false
+	opts.MaxWallClock = 3 * time.Minute
+	return New(opts)
+}
 
 // Run 执行一次完整会话。
 func (a *Agent) Run(ctx context.Context, in Input) (*Result, error) {
@@ -276,6 +298,9 @@ func (a *Agent) Run(ctx context.Context, in Input) (*Result, error) {
 		closing = "本次会话已超过时间预算，工具调用被中止。" +
 			"请立即基于现有信息给出最终回答，不要再调用任何工具。"
 	}
+	if strings.TrimSpace(a.opts.FinalInstruction) != "" {
+		closing = a.opts.FinalInstruction
+	}
 	msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: closing})
 	resp, err := a.chat(ctx, msgs, false)
 	if err != nil {
@@ -308,6 +333,10 @@ func allFailed(records []ToolRecord) bool {
 
 // chat 带重试地调用模型。
 func (a *Agent) chat(ctx context.Context, msgs []llm.Message, withTools bool) (*llm.ChatResponse, error) {
+	if a.opts.OnRequest != nil {
+		// 记录的是实际发送出去的内容（含本轮新追加的工具结果）。
+		a.opts.OnRequest(append([]llm.Message(nil), msgs...))
+	}
 	req := llm.ChatRequest{
 		Messages:        msgs,
 		Temperature:     *a.opts.Temperature,

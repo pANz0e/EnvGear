@@ -40,6 +40,9 @@ type ExecutePhase struct {
 	// maxWallClock 非 0 时覆盖计划里的任务墙钟（秒）。
 	// 用于「计划低估了安装耗时」这类情况，避免长任务被预算直接掐死。
 	maxWallClock int
+	// retryFailed 为 true 时，执行前把 failed/blocked 节点放回待办。
+	// 调度器显式要求「再试一次」时使用；普通续跑不会自动复活失败子图。
+	retryFailed bool
 }
 
 // Name 返回阶段名。
@@ -57,6 +60,15 @@ func (e *ExecutePhase) Run(ctx context.Context, st *RunState) error {
 	graph, err := contracts.Materialize(&st.Plan.Guide)
 	if err != nil {
 		return fmt.Errorf("物化 stage 图失败: %w", err)
+	}
+	if st.Graph != nil && st.Graph.MatchesGuide(&st.Plan.Guide) {
+		// 同一份计划的重跑：复用已有的图，已通过的节点不会被重新执行。
+		graph = st.Graph
+		if e.retryFailed {
+			if reset := graph.RequeueFailed(); len(reset) > 0 {
+				st.Log.Info("按调度器要求重试失败检查点", "stages", strings.Join(reset, ", "))
+			}
+		}
 	}
 	st.Graph = graph
 
@@ -551,6 +563,9 @@ func (e *ExecutePhase) failStage(st *RunState, graph *contracts.StageGraph, id, 
 }
 
 // snapshot 在 stage 成功后拍一个快照，作为回滚点。
+//
+// 每产生一个新快照就做一次「滚动保留」：超出 snapshot_keep 的最旧快照会被删除。
+// 默认 keep=1，因此第二个快照产生时第一个就被清理——长任务不会积累几十个镜像。
 func (e *ExecutePhase) snapshot(ctx context.Context, st *RunState, target, stageID string) string {
 	if !e.cfg.Tools.Runtime.SnapshotEnabled() {
 		return ""
@@ -563,7 +578,41 @@ func (e *ExecutePhase) snapshot(ctx context.Context, st *RunState, target, stage
 		st.Log.Warn("快照失败（不影响推进）", "stage", stageID, "err", err)
 		return ""
 	}
+	e.pruneSnapshots(ctx, st, target)
 	return tag
+}
+
+// pruneSnapshots 删除超出保留数量的旧快照。
+func (e *ExecutePhase) pruneSnapshots(ctx context.Context, st *RunState, target string) {
+	if st.Graph == nil || st.Control == nil {
+		return
+	}
+	keep := e.cfg.Tools.Runtime.SnapshotKeepValue()
+	old := st.Graph.PruneSnapshots(target, keep)
+	if len(old) == 0 {
+		return
+	}
+	if failed := st.Control.RemoveImages(ctx, old); len(failed) > 0 {
+		st.Log.Warn("清理旧快照失败", "target", target, "images", failed)
+		return
+	}
+	st.Log.Info("已清理旧快照（滚动保留）", "target", target, "keep", keep, "removed", len(old))
+}
+
+// CleanupSnapshots 删除全部回滚快照（任务成功后调用）。
+func (e *ExecutePhase) CleanupSnapshots(ctx context.Context, st *RunState) {
+	if st == nil || st.Control == nil || st.Graph == nil {
+		return
+	}
+	tags := st.Graph.ClearSnapshots()
+	if len(tags) == 0 {
+		return
+	}
+	if failed := st.Control.RemoveImages(ctx, tags); len(failed) > 0 {
+		st.Log.Warn("删除快照镜像失败", "images", failed)
+		return
+	}
+	st.Log.Info("已删除全部回滚快照", "count", len(tags))
 }
 
 // containerSnapshotTag 生成快照镜像标签。

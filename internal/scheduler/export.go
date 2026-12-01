@@ -33,7 +33,15 @@ type ExportResult struct {
 	ComposeFile string
 	Plans       []*exportSpec
 
-	// BuildLog 是最后一次 `docker compose up --build` 的输出。
+	// Single 表示这是单容器交付：产物只有 Dockerfile + assets，没有 compose。
+	Single bool
+	// ImageTag 是单容器导出验证时构建出的镜像标签。
+	ImageTag string
+	// AnswerDir / AnswerZip 是比赛交付包的位置（未启用时为空）。
+	AnswerDir string
+	AnswerZip string
+
+	// BuildLog 是最后一次构建（compose build 或 docker build）的输出。
 	BuildLog string
 	// Started 表示导出产物是否成功启动。
 	Started bool
@@ -203,8 +211,7 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 
 	entries := st.Recipe.Entries()
 	if len(entries) == 0 {
-		st.Log.Warn("构建配方为空，跳过导出（没有可翻译的命令）")
-		return nil
+		st.Log.Warn("构建配方为空：仍会产出最小镜像（环境完全由物料/计划声明构成）")
 	}
 
 	dir := filepath.Join(st.OutDir, "export")
@@ -212,8 +219,9 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 		return fmt.Errorf("创建导出目录失败: %w", err)
 	}
 
-	res := &ExportResult{Dir: dir}
 	g := &st.Plan.Guide
+	single := len(g.Containers) == 1
+	res := &ExportResult{Dir: dir, Single: single}
 	byContainer := groupByContainer(entries)
 
 	for _, c := range g.Containers {
@@ -224,48 +232,124 @@ func (p *ExportPhase) Run(ctx context.Context, st *RunState) error {
 			}
 		}
 
-		// 只准备「事实」：哪些命令属于这个容器、物料映射、依赖目录、构建期办不到的命令。
-		// Dockerfile 文本由模型产出，这里不做任何命令改写。
 		spec := buildExportSpec(c, containerMounts, byContainer[c.Name], peersOf(g, c.Name),
 			entryCmdOf(g, c.Name))
-		// 不跳过任何容器：**项目必须产出 Dockerfile**。
-		//
-		// 即使这个容器一条 build/runtime 命令都没有（环境完全由物料构成），也要
-		// 产出一个最小镜像——FROM + COPY 物料 + 能常驻的 CMD。否则用户拿到的是一个
-		// 「验收通过但没有任何镜像」的环境，CVE 复现就无从重建。
+		p.enrichSpec(st, spec)
+		if competitionDelivery(st) {
+			spec.Competition = true
+			spec.applyMaterialPrefix("assets")
+		}
 		if spec.MaterialOnly {
-			st.Log.Info("容器没有构建/运行命令，将产出最小镜像（FROM + 物料 + 常驻 CMD）",
+			st.Log.Info("容器没有成功命令，将产出最小镜像（FROM + 物料 + 常驻 CMD）",
 				"container", c.Name, "materials", len(spec.Materials))
 		}
-		if err := p.writeContainerContext(ctx, st, dir, spec, c, containerMounts, byContainer[c.Name]); err != nil {
+		if err := p.writeContainerContext(ctx, st, dir, spec, c, containerMounts, byContainer[c.Name], single); err != nil {
 			return err
 		}
 		res.Plans = append(res.Plans, spec)
 		st.Log.Info("已生成 Dockerfile",
 			"container", c.Name,
+			"all_cmds", len(spec.All),
 			"build_cmds", len(spec.Build),
 			"runtime_cmds", len(spec.Runtime),
+			"probes", len(spec.Probes),
 			"unbuildable", len(spec.Unbuildable),
 			"materials", len(spec.Materials))
 	}
 
 	if len(res.Plans) == 0 {
-		st.Log.Warn("没有任何容器生成了 Dockerfile，跳过 compose 生成")
+		st.Log.Warn("没有任何容器生成了 Dockerfile，跳过导出")
 		return nil
 	}
 
-	composePath, err := writeExportCompose(dir, st.Task.ID, g, res.Plans, containerDeps(st.Graph, res.Plans))
-	if err != nil {
-		return err
+	if single {
+		// 单容器不需要编排：产物就是 export/Dockerfile + export/assets。
+		res.ComposeFile = ""
+	} else {
+		composePath, err := writeExportCompose(dir, st.Task.ID, g, res.Plans, containerDeps(st.Graph, res.Plans))
+		if err != nil {
+			return err
+		}
+		res.ComposeFile = composePath
 	}
-	res.ComposeFile = composePath
 	if err := writeExportReadme(dir, st, res); err != nil {
 		st.Log.Warn("写导出说明失败", "err", err)
 	}
 
 	st.Export = res
-	st.Log.Info("导出完成", "dir", dir, "compose", composePath)
+	st.Log.Info("导出完成", "dir", dir, "single", single, "compose", res.ComposeFile)
 	return nil
+}
+
+// enrichSpec 把任务级事实（冻结路径、验收、执行者结论）注入导出事实包。
+//
+// 这一步是「为什么这条命令重要」的来源：只看命令文本，翻译模型很容易把
+// 关键修复当成自检删掉；把验收证据与执行者结论一起给它，判断才可靠。
+func (p *ExportPhase) enrichSpec(st *RunState, spec *exportSpec) {
+	if st == nil || st.Plan == nil || spec == nil {
+		return
+	}
+	g := &st.Plan.Guide
+	spec.TaskID = g.Task.ID
+	spec.TaskKind = g.Task.Kind
+	spec.TaskSummary = g.Task.Summary
+	spec.CVE = g.Task.CVE
+	spec.FrozenPaths = append([]string(nil), g.Task.FrozenPaths...)
+	spec.Submission = g.Task.Submission
+	spec.Diagnosis = st.Plan.DecisionReason
+	for _, a := range st.Plan.Assumptions {
+		if strings.TrimSpace(a.What) == "" {
+			continue
+		}
+		line := strings.TrimSpace(a.What)
+		if strings.TrimSpace(a.Why) != "" {
+			line += "（依据：" + strings.TrimSpace(a.Why) + "）"
+		}
+		spec.Assumptions = append(spec.Assumptions, line)
+	}
+	if len(spec.Assumptions) > 6 {
+		spec.Assumptions = spec.Assumptions[:6]
+	}
+	spec.Acceptance = exportAcceptance{
+		Kind:   g.Acceptance.Kind,
+		RunIn:  g.Acceptance.RunIn,
+		Cmd:    g.Acceptance.Cmd,
+		Expect: g.Acceptance.Expect,
+	}
+	if st.Acceptance != nil {
+		spec.Acceptance.State = string(st.Acceptance.State)
+		spec.Acceptance.Reason = st.Acceptance.Reason
+		if len(st.Acceptance.Probes) > 0 {
+			spec.Acceptance.Observed = st.Acceptance.Probes[0].Observed
+		}
+	}
+	spec.StageNotes = readStageNotes(st, spec.Container)
+}
+
+// readStageNotes 读取某个容器在各检查点结束时留下的结论。
+func readStageNotes(st *RunState, container string) []exportStageNote {
+	if st == nil || st.Plan == nil {
+		return nil
+	}
+	dir := filepath.Join(st.OutDir, "workers", safeName(container))
+	var out []exportStageNote
+	for _, s := range st.Plan.Guide.Stages {
+		if s.Container != container {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "stage-"+safeName(s.ID)+".md"))
+		if err != nil {
+			continue
+		}
+		out = append(out, exportStageNote{
+			Stage:     s.ID,
+			Container: s.Container,
+			Phase:     s.Phase,
+			Goal:      s.Goal,
+			Answer:    string(raw),
+		})
+	}
+	return out
 }
 
 // -----------------------------------------------------------------------------
@@ -767,17 +851,20 @@ func dedupePaths(in []string) []string {
 // 没有任何"从运行现场捕获依赖"的动作——依赖必须由 Dockerfile 自己装。
 func (p *ExportPhase) writeContainerContext(ctx context.Context, st *RunState, root string,
 	spec *exportSpec, c contracts.Container, mounts []contracts.Mount,
-	entries []RecipeEntry) error {
+	entries []RecipeEntry, single bool) error {
 
-	return p.writeContainerFiles(ctx, st, root, spec, c, mounts, entries)
+	return p.writeContainerFiles(ctx, st, root, spec, c, mounts, entries, single)
 }
 
 // writeContainerFiles 写 Dockerfile 与物料副本。
 func (p *ExportPhase) writeContainerFiles(ctx context.Context, st *RunState, root string,
 	spec *exportSpec, c contracts.Container, mounts []contracts.Mount,
-	entries []RecipeEntry) error {
+	entries []RecipeEntry, single bool) error {
 
-	dir := filepath.Join(root, safeName(c.Name))
+	dir := root
+	if !single {
+		dir = filepath.Join(root, safeName(c.Name))
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -790,8 +877,6 @@ func (p *ExportPhase) writeContainerFiles(ctx context.Context, st *RunState, roo
 	}
 	st.Log.Info("Dockerfile 由模型翻译生成",
 		"container", c.Name, "lines", strings.Count(dockerfile, "\n")+1)
-	// 记录镜像里是否真的有 HEALTHCHECK：compose 的 depends_on 条件要据此降级，
-	// 否则会出现「service_healthy 指向一个没有 healthcheck 的容器」而起不来。
 	spec.HasHealthcheck = strings.Contains(strings.ToUpper(dockerfile), "HEALTHCHECK")
 	if err := writeText(filepath.Join(dir, "Dockerfile"), dockerfile); err != nil {
 		return err
@@ -799,21 +884,21 @@ func (p *ExportPhase) writeContainerFiles(ctx context.Context, st *RunState, roo
 
 	// 把被 COPY 的物料真的复制进构建上下文，导出物才自包含。
 	for _, m := range mounts {
-		if m.Container != c.Name {
+		if m.Container != c.Name || m.External {
 			continue
 		}
 		if !materialNeeded(spec, m.Name) {
 			continue
 		}
-		if err := copyIntoContext(dir, m); err != nil {
+		if err := copyIntoContext(dir, m, spec.MaterialPrefix); err != nil {
 			return fmt.Errorf("复制物料 %s 到构建上下文失败: %w", m.Name, err)
 		}
 	}
 	return nil
 }
 
-// copyIntoContext 把物料复制到 <ctx>/materials/<name>。
-func copyIntoContext(ctxDir string, m contracts.Mount) error {
+// copyIntoContext 把物料复制到 <ctx>/<prefix>/<name>。
+func copyIntoContext(ctxDir string, m contracts.Mount, prefix string) error {
 	src := m.LocalPath
 	if src == "" {
 		return nil
@@ -822,7 +907,10 @@ func copyIntoContext(ctxDir string, m contracts.Mount) error {
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(ctxDir, "materials", safeName(m.Name))
+	if strings.TrimSpace(prefix) == "" {
+		prefix = "materials"
+	}
+	dst := filepath.Join(ctxDir, filepath.FromSlash(prefix), safeName(m.Name))
 	if st.IsDir() {
 		return copyTree(src, dst)
 	}
@@ -1110,11 +1198,18 @@ func writeExportReadme(dir string, st *RunState, res *ExportResult) error {
 			fmt.Fprintf(&b, "- 漏洞：%s\n", st.Plan.Guide.Task.CVE.ID)
 		}
 	}
-	b.WriteString("- 生成方式：把 worker 成功执行过的命令按原顺序翻译成 Dockerfile\n")
-	b.WriteString("- 物料：只 COPY 命令里真正引用过的那些，因此产物是自包含的\n")
-	b.WriteString("- 纯物料容器（没有任何构建/运行命令）会产出最小镜像：`FROM` + 复制物料 + 常驻 `CMD`\n\n")
+	b.WriteString("- 生成方式：把 worker 成功执行过的命令连同检查点结论一起交给模型翻译成 Dockerfile\n")
+	b.WriteString("- 物料：只 COPY 命令里真正引用过、且不是外部提供的那些，因此产物是自包含的\n")
+	b.WriteString("- 纯物料容器（没有任何成功命令）会产出最小镜像：`FROM` + 复制物料 + 常驻 `CMD`\n\n")
 
-	b.WriteString("## 怎么起\n\n```\ndocker compose -f compose.yaml up -d --build\n```\n\n")
+	if res.Single {
+		b.WriteString("## 怎么起（单容器，不需要 compose）\n\n```\n")
+		b.WriteString("docker build -t <tag> .\n")
+		b.WriteString("docker run -d --name <name> <tag>\n")
+		b.WriteString("```\n\n")
+	} else {
+		b.WriteString("## 怎么起\n\n```\ndocker compose -f compose.yaml up -d --build\n```\n\n")
+	}
 
 	b.WriteString("## 每个容器的翻译说明\n\n")
 	for _, p := range res.Plans {

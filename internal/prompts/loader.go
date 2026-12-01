@@ -19,6 +19,8 @@ const (
 	PlannerReplan  = "planner.replan.md"
 	WorkerSystem   = "worker.system.md"
 	VerifyDiagnose = "verify.diagnose.md"
+	// SchedulerSystem 是「贯穿整个任务生命周期」的调度智能体提示词。
+	SchedulerSystem = "scheduler.system.md"
 	// ExportDockerfile 是「把构建配方翻译成 Dockerfile」的一次性对话提示词。
 	ExportDockerfile = "export.dockerfile.md"
 	SubAgentSystem   = "shared/subagent.system.md"

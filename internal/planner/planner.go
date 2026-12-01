@@ -36,6 +36,11 @@ type Request struct {
 	SearchBackend string
 	// NativeSearch 表示服务商是否提供了原生检索。
 	NativeSearch bool
+	// ExtraInstruction 是调度器追加给规划器的一段要求（例如「上一轮验证失败，
+	// 重点检查 /tmp 下的污染目录」）。它只影响本次规划，不写进最终计划。
+	ExtraInstruction string
+	// PreviousPlan 是上一版计划的 JSON 文本。重规划时提供，避免规划器从零重新探索。
+	PreviousPlan string
 	// ExtraCheck 是可选的额外校验（例如检查物料是否真的落在磁盘上）。
 	// 返回的错误文本会进入修复轮，因此措辞要能让模型知道怎么改。
 	ExtraCheck func(*contracts.Plan) []string
@@ -110,6 +115,14 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 	res := &Result{RawAnswer: run.Answer, RunResult: run}
 	plan, report, parseErr := parseAndCheck(run.Answer)
 
+	// 修复轮使用「没有工具」的会话：上一次输出不是合法 JSON 时，继续给工具只会
+	// 让它重新探索（实测修复轮又跑了 10 分钟工具调用，仍然没有产出计划）。
+	repairAg, rerr := p.ag.WithoutTools()
+	if rerr != nil {
+		p.log.Warn("创建无工具修复会话失败，退回原会话", "err", rerr)
+		repairAg = p.ag
+	}
+
 	for attempt := 0; attempt < req.MaxRepair; attempt++ {
 		if parseErr == nil && !report.HasError() {
 			break
@@ -135,11 +148,14 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 		if len(previous) > 30000 {
 			previous = previous[:30000] + "\n...[已截断]"
 		}
-		repairAns, rerr := p.ag.Run(ctx, agent.Input{
+		repairAns, rerr := repairAg.Run(ctx, agent.Input{
 			PromptName: prompts.PlannerRepair,
 			PromptVars: map[string]string{
-				"Errors":   problemText,
-				"Previous": previous,
+				"Errors":       problemText,
+				"Previous":     previous,
+				"TaskID":       req.TaskID,
+				"Task":         req.RawInput,
+				"WorkspaceDir": req.WorkspaceDir,
 			},
 			User: "请按要求重新输出修正后的计划 JSON。",
 		})
@@ -212,6 +228,18 @@ func buildUserMessage(req Request) string {
 	}
 	b.WriteString("- 物料必须由你现在取到暂存区，并把真实 staging_path 与 sha256 写进 materials。\n")
 	b.WriteString("- 计划里执行者只认容器内路径（如 /src），不要写 URL。\n")
+	if strings.TrimSpace(req.ExtraInstruction) != "" {
+		b.WriteString("\n## 调度器补充要求（优先处理）\n\n")
+		b.WriteString(req.ExtraInstruction)
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(req.PreviousPlan) != "" {
+		b.WriteString("\n## 上一版计划（如果它被校验拒绝，请基于它修正；不要从零重新探索）\n\n")
+		b.WriteString("```json\n")
+		b.WriteString(req.PreviousPlan)
+		b.WriteString("\n```\n\n")
+		b.WriteString("请保留其中仍然正确的诊断与检查点，只修正错误或与当前事实冲突的部分。\n")
+	}
 	return b.String()
 }
 

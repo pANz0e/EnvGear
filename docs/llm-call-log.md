@@ -22,7 +22,9 @@ client := llmlog.Wrap(llm.NewOpenAI(opts), recorder, "planner")
 ```
 
 `recorder` 由调度器在任务开始时创建（`internal/scheduler`），生命周期跟随任务，
-各阶段共享同一个记录器，阶段本身不需要管理文件。
+各阶段共享同一个记录器，阶段本身不需要管理文件。`resume` / `reexport` 从磁盘恢复任务时
+会重新挂上记录器，因此调度器、规划器、执行者、导出翻译的调用都会落盘
+（`agent` 字段分别是 `scheduler` / `planner` / `worker/<容器>` / `export/dockerfile`）。
 
 ## 文件布局
 

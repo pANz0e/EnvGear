@@ -87,11 +87,13 @@ run（= plan，同义名）选项:
   --api-key string       临时覆盖密钥（避免密钥落盘）
   --skip-checks          跳过环境自检
   --require-runtime      容器运行时缺失时视为硬失败
+  --scheduler string     llm（默认）| pipeline，覆盖配置里的 scheduler.mode
   --log-level string     debug | info | warn | error（默认 info）
 
-流水线依次执行：planner → prepare → execute → verify → export → verify-export。
+流水线默认由 LLM 调度器编排：planner → prepare → execute → verify → export → verify-export，
+每一步由调度器根据结果决定是否继续、重试或重规划；--scheduler pipeline 使用固定顺序。
 中途 Ctrl+C / kill 时现场会保留在 runs/<id>/（plan.json、recipe.jsonl、
-state.json、worker 会话、evidence/），用 envgear resume --run runs/<id> 继续。
+state.json、scheduler/、workers/、evidence/），用 envgear resume --run runs/<id> 继续。
 
 resume 选项:
   --run string           任务产出目录
@@ -121,6 +123,7 @@ type commonFlags struct {
 	skipChecks     bool
 	requireRuntime bool
 	logLevel       string
+	schedulerMode  string
 }
 
 func addCommonFlags(fs *flag.FlagSet, c *commonFlags) {
@@ -132,6 +135,7 @@ func addCommonFlags(fs *flag.FlagSet, c *commonFlags) {
 	fs.BoolVar(&c.skipChecks, "skip-checks", false, "跳过环境自检")
 	fs.BoolVar(&c.requireRuntime, "require-runtime", false, "容器运行时缺失视为硬失败")
 	fs.StringVar(&c.logLevel, "log-level", "info", "日志级别")
+	fs.StringVar(&c.schedulerMode, "scheduler", "", "调度方式：llm（默认）| pipeline")
 }
 
 func runPlan(args []string) error {
@@ -192,6 +196,10 @@ func runPlan(args []string) error {
 		return fmt.Errorf("解析 planner 配置失败: %w\n提示：请设置环境变量 %s，或用 --api-key 临时提供",
 			err, apiKeyHint(cfg))
 	}
+	schedResolved, err := resolveSchedulerResolved(cfg, c, resolved)
+	if err != nil {
+		return err
+	}
 	logger.Info("配置就绪", "planner", resolved.Summary(), "out_dir", outRoot)
 
 	pro := prompts.New(c.promptsDir)
@@ -205,18 +213,20 @@ func runPlan(args []string) error {
 	defer stop()
 
 	sch := scheduler.New(scheduler.Options{
-		Config:          cfg,
-		Resolved:        resolved,
-		Prompts:         pro,
-		Logger:          logger,
-		OutDir:          outRoot,
-		ConfigPath:      c.configPath,
-		PromptsDir:      c.promptsDir,
-		SkipChecks:      c.skipChecks,
-		Cleanup:         *cleanup,
-		PlanFile:        *planFile,
-		MaxWallClockSec: *maxWall,
-		RequireRuntime:  c.requireRuntime,
+		Config:            cfg,
+		Resolved:          resolved,
+		SchedulerResolved: schedResolved,
+		Prompts:           pro,
+		Logger:            logger,
+		OutDir:            outRoot,
+		ConfigPath:        c.configPath,
+		PromptsDir:        c.promptsDir,
+		SkipChecks:        c.skipChecks,
+		Cleanup:           *cleanup,
+		PlanFile:          *planFile,
+		MaxWallClockSec:   *maxWall,
+		RequireRuntime:    c.requireRuntime,
+		SchedulerMode:     c.schedulerMode,
 	})
 
 	task := &scheduler.Task{
@@ -274,6 +284,10 @@ func runReexport(args []string) error {
 	if err != nil {
 		return fmt.Errorf("解析配置失败: %w", err)
 	}
+	schedResolved, err := resolveSchedulerResolved(cfg, c, resolved)
+	if err != nil {
+		return err
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr,
 		&slog.HandlerOptions{Level: parseLevel(c.logLevel)}))
 
@@ -283,7 +297,8 @@ func runReexport(args []string) error {
 	}
 	pro := prompts.New(c.promptsDir)
 	sch := scheduler.New(scheduler.Options{
-		Config: cfg, Resolved: resolved, Prompts: pro, Logger: logger, OutDir: *runDir,
+		Config: cfg, Resolved: resolved, SchedulerResolved: schedResolved,
+		Prompts: pro, Logger: logger, OutDir: *runDir, SchedulerMode: c.schedulerMode,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -325,16 +340,22 @@ func runResume(args []string) error {
 	if err != nil {
 		return fmt.Errorf("解析配置失败: %w", err)
 	}
+	schedResolved, err := resolveSchedulerResolved(cfg, c, resolved)
+	if err != nil {
+		return err
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr,
 		&slog.HandlerOptions{Level: parseLevel(c.logLevel)}))
 	pro := prompts.New(c.promptsDir)
 
 	sch := scheduler.New(scheduler.Options{
-		Config:   cfg,
-		Resolved: resolved,
-		Prompts:  pro,
-		Logger:   logger,
-		OutDir:   *runDir,
+		Config:            cfg,
+		Resolved:          resolved,
+		SchedulerResolved: schedResolved,
+		Prompts:           pro,
+		Logger:            logger,
+		OutDir:            *runDir,
+		SchedulerMode:     c.schedulerMode,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -420,6 +441,31 @@ func apiKeyHint(cfg *config.File) string {
 		return p.APIKeyEnv
 	}
 	return "该服务商的 api_key_env"
+}
+
+// resolveSchedulerResolved 解析调度器角色的模型配置。
+//
+// 没有显式配置 roles.scheduler 时退回 planner 的解析结果：调度器仍然可以工作，
+// 只是不再要求额外配置一个角色。pipeline 模式下甚至不需要调度器模型。
+func resolveSchedulerResolved(cfg *config.File, c commonFlags, planner *config.Resolved) (*config.Resolved, error) {
+	if cfg == nil {
+		return planner, nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(c.schedulerMode))
+	if mode == "" {
+		mode = cfg.Scheduler.SchedulerMode()
+	}
+	if mode == "pipeline" || mode == "fixed" {
+		return planner, nil
+	}
+	res, err := cfg.Resolve("scheduler", c.provider, c.model, c.apiKey)
+	if err == nil {
+		return res, nil
+	}
+	if planner != nil {
+		return planner, nil
+	}
+	return nil, fmt.Errorf("解析调度器配置失败: %w（可在配置里加 roles.scheduler，或设 scheduler.mode: pipeline）", err)
 }
 
 // resolveOutDir 决定任务产物根目录：命令行优先，其次配置 paths.output_dir，最后回退 runs。

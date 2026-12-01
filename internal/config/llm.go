@@ -20,8 +20,89 @@ type File struct {
 	Providers     []Provider            `yaml:"providers"`
 	Roles         map[string]RoleConfig `yaml:"roles"`
 	Agent         AgentConfig           `yaml:"agent"`
+	Scheduler     SchedulerConfig       `yaml:"scheduler"`
+	Competition   CompetitionConfig     `yaml:"competition"`
 	Tools         ToolsConfig           `yaml:"tools"`
 	Logging       LoggingConfig         `yaml:"logging"`
+}
+
+// SchedulerConfig 控制「谁来调度」。
+//
+// llm 模式用一个长会话智能体贯穿整个任务生命周期：它自己决定什么时候规划、
+// 准备、执行、验证、导出，并在最后确认交付物。pipeline 模式保留原来的固定流水线，
+// 用于离线调试与没有模型可用时的降级。
+type SchedulerConfig struct {
+	// Mode: llm（默认）| pipeline
+	Mode string `yaml:"mode"`
+	// MaxWallClockSec 是整个调度会话的墙钟预算（秒）。0 表示按计划预算放宽。
+	MaxWallClockSec int `yaml:"max_wall_clock_sec"`
+	// RequireExportVerify 为 true 时，调度器不允许在没有通过导出验证时宣称成功。
+	RequireExportVerify *bool `yaml:"require_export_verify"`
+}
+
+// SchedulerMode 返回调度模式（默认 llm）。
+func (s SchedulerConfig) SchedulerMode() string {
+	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+	case "pipeline", "fixed":
+		return "pipeline"
+	default:
+		return "llm"
+	}
+}
+
+// RequireExportVerified 返回是否要求导出验证通过（默认 true）。
+func (s SchedulerConfig) RequireExportVerified() bool {
+	if s.RequireExportVerify == nil {
+		return true
+	}
+	return *s.RequireExportVerify
+}
+
+// CompetitionConfig 是「比赛交付」相关配置。
+type CompetitionConfig struct {
+	// Enabled 为 true 时按比赛要求打包 answer.zip（单容器、增量 Dockerfile）。
+	// 用指针区分「没写」与「显式关闭」：本仓库面向比赛，没写时默认开启。
+	Enabled *bool `yaml:"enabled"`
+	// TaskID 可选：交付目录名（例如 task-0103）。留空时用计划里的任务标识。
+	TaskID string `yaml:"task_id"`
+	// AnswerDir 是打包目录名（默认 answer）。
+	AnswerDir string `yaml:"answer_dir"`
+	// TaskPrefix 是题解目录名前缀（默认 task-）。
+	TaskPrefix string `yaml:"task_prefix"`
+	// Zip 为 true 时额外生成 answer.zip（默认 true）。
+	Zip *bool `yaml:"zip"`
+}
+
+// AnswerDirValue 返回打包目录名。
+func (c CompetitionConfig) AnswerDirValue() string {
+	if strings.TrimSpace(c.AnswerDir) != "" {
+		return c.AnswerDir
+	}
+	return "answer"
+}
+
+// EnabledValue 返回是否启用比赛打包（未配置时默认开启）。
+func (c CompetitionConfig) EnabledValue() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// TaskPrefixValue 返回题解目录名前缀。
+func (c CompetitionConfig) TaskPrefixValue() string {
+	if strings.TrimSpace(c.TaskPrefix) != "" {
+		return c.TaskPrefix
+	}
+	return "task-"
+}
+
+// ZipEnabled 返回是否生成 answer.zip（默认 true）。
+func (c CompetitionConfig) ZipEnabled() bool {
+	if c.Zip == nil {
+		return true
+	}
+	return *c.Zip
 }
 
 // PathsConfig 是产物与日志的落盘位置。
@@ -191,6 +272,13 @@ type RuntimeCfg struct {
 	MaxReplans int `yaml:"max_replans"`
 	// SnapshotAfterStage 为 true 时每个 stage 成功后 docker commit 一次。
 	SnapshotAfterStage *bool `yaml:"snapshot_after_stage"`
+	// SnapshotKeep 是每个容器最多保留的回滚快照数（默认 1）。
+	//
+	// 每成功一个 stage 就产生一个新快照；超过这个数量时，最旧的快照会被删除。
+	// 设为 0 表示不限制（不推荐：大赛环境下长任务会积累几十个镜像）。
+	SnapshotKeep int `yaml:"snapshot_keep"`
+	// CleanupSnapshotsOnSuccess 为 true 时，任务成功交付后删除全部回滚快照。
+	CleanupSnapshotsOnSuccess *bool `yaml:"cleanup_snapshots_on_success"`
 	// RollbackOnRetry 为 true 时，某个 stage 重试前先回滚到最近一次成功快照。
 	// 这样重试是「从干净状态重来」，而不是在脏环境上叠加。
 	RollbackOnRetry *bool `yaml:"rollback_on_retry"`
@@ -278,6 +366,25 @@ func (r RuntimeCfg) SnapshotEnabled() bool {
 		return true
 	}
 	return *r.SnapshotAfterStage
+}
+
+// SnapshotKeepValue 返回每个容器保留的快照数（默认 1）。
+//
+// 语义是「滚动保留」：每产生一个新快照，超出 keep 的最旧快照会被删除。
+// 1 表示只保留最新一个回滚点——这正好满足「产生第二个备份时清理第一个」。
+func (r RuntimeCfg) SnapshotKeepValue() int {
+	if r.SnapshotKeep <= 0 {
+		return 1
+	}
+	return r.SnapshotKeep
+}
+
+// CleanupSnapshotsOnSuccessEnabled 返回任务成功后是否删除全部快照（默认开启）。
+func (r RuntimeCfg) CleanupSnapshotsOnSuccessEnabled() bool {
+	if r.CleanupSnapshotsOnSuccess == nil {
+		return true
+	}
+	return *r.CleanupSnapshotsOnSuccess
 }
 
 // ShellToolCfg 是兜底 shell 工具的配置。
@@ -423,6 +530,21 @@ func (f *File) applyDefaults() {
 	}
 	if f.Paths.OutputDir == "" {
 		f.Paths.OutputDir = "runs"
+	}
+	if f.Scheduler.Mode == "" {
+		f.Scheduler.Mode = "llm"
+	}
+	if f.Scheduler.MaxWallClockSec <= 0 {
+		f.Scheduler.MaxWallClockSec = 7200
+	}
+	if f.Competition.AnswerDir == "" {
+		f.Competition.AnswerDir = "answer"
+	}
+	if f.Competition.TaskPrefix == "" {
+		f.Competition.TaskPrefix = "task-"
+	}
+	if f.Tools.Runtime.SnapshotKeep <= 0 {
+		f.Tools.Runtime.SnapshotKeep = 1
 	}
 	if f.Logging.LLMCalls.MaxLineBytes <= 0 {
 		f.Logging.LLMCalls.MaxLineBytes = 1 << 20

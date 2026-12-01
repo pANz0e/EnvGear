@@ -229,6 +229,24 @@ func (s *Scheduler) Resume(ctx context.Context, outDir string) (*RunState, error
 	if err != nil {
 		return st, err
 	}
+	closeLog := s.attachLLMLog(st)
+	defer closeLog()
+
+	if s.useLLMScheduler() {
+		orch, err := newOrchestrator(s, st)
+		if err != nil {
+			return st, err
+		}
+		runErr := orch.Run(ctx, loadSchedulerHistory(st.OutDir), true)
+		if runErr != nil {
+			SaveRunState(st, "scheduler(failed)")
+		} else {
+			SaveRunState(st, "scheduler(done)")
+		}
+		WriteUsage(st)
+		_ = WriteReport(st)
+		return st, runErr
+	}
 
 	byName := map[string]PipelinePhase{}
 	for _, ph := range s.phases {
@@ -252,6 +270,12 @@ func (s *Scheduler) Resume(ctx context.Context, outDir string) (*RunState, error
 		}
 		SaveRunState(st, name+"(done)")
 		st.Log.Info("阶段完成", "stage", name, "耗时", time.Since(start).Round(time.Millisecond))
+	}
+	s.cleanupSnapshotsOnSuccess(ctx, st)
+	if s.opts.Config != nil && s.opts.Config.Competition.EnabledValue() {
+		if err := TryWriteAnswerPackage(st); err != nil {
+			return st, err
+		}
 	}
 	WriteUsage(st)
 	return st, nil

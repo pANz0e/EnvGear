@@ -22,6 +22,26 @@ import (
 	"envgear/internal/tools"
 )
 
+// plannerStageLimit 是计划里检查点数量的硬上限。
+//
+// 之前是 20，模型很容易把每个小检查都拆成一个 stage，产物又长又难执行。
+// 现在默认 8：一个检查点应当是一次「可验证的状态跃迁」，不是一条命令。
+const plannerStageLimit = 8
+
+// plannerMaxSteps 是探索步数的硬上限。
+//
+// 提示词已经要求「10~15 次工具调用」，但实测模型仍会做 40+ 次（反复对比二进制、
+// 尝试多个修复变体），把 10 分钟墙钟耗尽后输出不完整 JSON。这里给一个硬上限，
+// 到点后用 FinalInstruction 强制它输出计划；详细验证留给执行阶段。
+const plannerMaxSteps = 30
+
+func plannerMaxStepsFor(configured int) int {
+	if configured <= 0 || configured > plannerMaxSteps {
+		return plannerMaxSteps
+	}
+	return configured
+}
+
 // PlannerPhase 是流水线的第一个阶段：跑规划器，产出计划。
 type PlannerPhase struct {
 	cfg      *config.File
@@ -31,6 +51,8 @@ type PlannerPhase struct {
 	// planFile 非空时直接加载磁盘上的计划，跳过模型调用。
 	// 用于反复调执行阶段时省掉重复规划的开销。
 	planFile string
+	// extraInstruction 是调度器追加给本次规划的要求（由 Orchestrator 临时设置）。
+	extraInstruction string
 }
 
 // Name 返回阶段名。
@@ -90,7 +112,7 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 		Client:          llmlog.Wrap(s.buildClient(), st.LLMLog, "planner"),
 		Prompts:         s.prompts,
 		Registry:        recon.Registry,
-		MaxSteps:        s.resolved.MaxSteps,
+		MaxSteps:        plannerMaxStepsFor(s.resolved.MaxSteps),
 		MaxContextChar:  contextChars,
 		KeepRecent:      s.cfg.Agent.KeepRecentMsgs,
 		MaxRetries:      s.cfg.Agent.RetriesValue(),
@@ -100,7 +122,9 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 		Temperature:     floatPtr(s.cfg.Agent.TemperatureValue()),
 		NativeWebSearch: s.resolved.NativeWeb,
 		MaxWallClock:    time.Duration(s.cfg.Agent.MaxWallClockS) * time.Second,
-		Logger:          st.Log,
+		FinalInstruction: "已达到探索预算。请立即基于已有事实输出完整的计划 JSON；" +
+			"不要再调用工具、不要解释、不要代码块围栏。",
+		Logger: st.Log,
 	})
 	if err != nil {
 		return fmt.Errorf("创建规划器失败: %w", err)
@@ -112,19 +136,30 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 	pl := planner.New(ag, s.prompts, st.Log)
 
 	req := planner.Request{
-		TaskID:        st.Task.ID,
-		RawInput:      st.Task.RawInput,
-		WorkspaceDir:  st.WorkspaceDir,
-		PocDir:        filepath.Join(st.WorkspaceDir, "poc"),
-		StagingDir:    st.StagingDir,
-		AllowAutofill: st.Task.AllowAutofill,
-		MaxStages:     20,
-		MaxRepair:     1,
-		SearchBackend: backendName,
-		NativeSearch:  s.resolved.NativeWeb,
+		TaskID:           st.Task.ID,
+		RawInput:         st.Task.RawInput,
+		WorkspaceDir:     st.WorkspaceDir,
+		PocDir:           filepath.Join(st.WorkspaceDir, "poc"),
+		StagingDir:       st.StagingDir,
+		AllowAutofill:    st.Task.AllowAutofill,
+		MaxStages:        plannerStageLimit,
+		MaxRepair:        3,
+		SearchBackend:    backendName,
+		NativeSearch:     s.resolved.NativeWeb,
+		ExtraInstruction: strings.TrimSpace(s.extraInstruction),
 	}
-	if req.MaxStages > 20 {
-		req.MaxStages = 20
+	if st.Plan != nil {
+		// 重规划 / 校验失败后重试：把上一版计划交给它，避免从零重新探索。
+		if raw, err := json.MarshalIndent(st.Plan, "", " "); err == nil {
+			prev := string(raw)
+			if len(prev) > 30000 {
+				prev = prev[:30000] + "\n...（上一版计划已截断）"
+			}
+			req.PreviousPlan = prev
+		}
+	}
+	if req.MaxStages > plannerStageLimit {
+		req.MaxStages = plannerStageLimit
 	}
 	// 纯代码校验管不到磁盘：物料的 local_path 必须真的存在，否则控制面挂载时会失败。
 	req.ExtraCheck = func(p *contracts.Plan) []string {
@@ -487,7 +522,126 @@ func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 }
 
 // WriteReport 写人类可读的汇总报告。
+//
+// 刻意保持简短：完整计划在 plan.json / plan.yaml，完整过程在 planner/ workers/ llm/。
+// summary.md 只回答「任务是什么、环境有哪些、每个检查点什么状态、交付是否验证」，
+// 不再把设计说明、假设、逐条探针全部抄一遍。
 func WriteReport(st *RunState) error {
+	if st == nil || st.OutDir == "" {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("# 任务摘要\n\n")
+	if st.Task != nil {
+		fmt.Fprintf(&b, "- 任务标识：%s\n", st.Task.ID)
+	}
+	if st.Plan != nil {
+		g := &st.Plan.Guide
+		fmt.Fprintf(&b, "- 计划：%s（第 %d 版）\n", st.Plan.PlanID, st.Plan.Revision)
+		fmt.Fprintf(&b, "- 类型：%s\n", g.Task.Kind)
+		fmt.Fprintf(&b, "- 决策：%s\n", st.Plan.Decision)
+		if g.Task.Summary != "" {
+			fmt.Fprintf(&b, "- 目标：%s\n", g.Task.Summary)
+		}
+		if len(g.Task.FrozenPaths) > 0 {
+			fmt.Fprintf(&b, "- 冻结路径：%s\n", strings.Join(g.Task.FrozenPaths, ", "))
+		}
+	} else {
+		b.WriteString("- 计划：未能产出\n")
+	}
+
+	if st.Plan != nil {
+		g := &st.Plan.Guide
+		b.WriteString("\n## 环境\n\n")
+		for _, c := range g.Containers {
+			fmt.Fprintf(&b, "- `%s`：`%s`（%s）\n", c.Name, c.Image, c.Role)
+		}
+		if len(g.Mounts) > 0 {
+			b.WriteString("\n物料：\n")
+			for _, m := range g.Mounts {
+				ext := ""
+				if m.External {
+					ext = "，外部提供（不 COPY）"
+				}
+				fmt.Fprintf(&b, "- `%s` → %s:%s%s\n", m.Name, m.Container, m.To, ext)
+			}
+		}
+
+		b.WriteString("\n## 检查点\n\n")
+		b.WriteString("| 检查点 | 容器 | 阶段 | 状态 | 目标 |\n|---|---|---|---|---|\n")
+		for _, s := range g.Stages {
+			state := "待执行"
+			if st.Graph != nil {
+				if n, ok := st.Graph.Node(s.ID); ok && n != nil {
+					state = n.State.String()
+				}
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
+				s.ID, s.Container, s.Phase, state, oneLine(s.Goal, 120))
+		}
+		if st.Graph != nil {
+			done, total := st.Graph.Progress()
+			fmt.Fprintf(&b, "\n完成度：%d/%d\n", done, total)
+			for _, n := range st.Graph.Nodes() {
+				if n.State.Satisfied() || n.LastReport == "" {
+					continue
+				}
+				fmt.Fprintf(&b, "- **%s 未通过**：%s\n", n.Stage.ID, oneLine(n.LastReport, 300))
+			}
+		}
+
+		b.WriteString("\n## 验收\n\n")
+		if st.Acceptance == nil {
+			b.WriteString("- 尚未执行\n")
+		} else {
+			fmt.Fprintf(&b, "- 状态：**%s**\n", st.Acceptance.State)
+			fmt.Fprintf(&b, "- 理由：%s\n", oneLine(st.Acceptance.Reason, 300))
+			fmt.Fprintf(&b, "- 命令：`%s` @ %s\n", oneLine(g.Acceptance.Cmd, 300), g.Acceptance.RunIn)
+			fmt.Fprintf(&b, "- 期望：%s\n", expectText(g.Acceptance.Expect))
+			if len(st.Acceptance.Probes) > 0 && st.Acceptance.Probes[0].Observed != "" {
+				fmt.Fprintf(&b, "- 实测：%s\n", oneLine(st.Acceptance.Probes[0].Observed, 500))
+			}
+		}
+
+		b.WriteString("\n## 交付\n\n")
+		if st.Export == nil {
+			b.WriteString("- 尚未导出\n")
+		} else {
+			fmt.Fprintf(&b, "- 目录：`%s`\n", st.Export.Dir)
+			fmt.Fprintf(&b, "- 单容器：%v\n", st.Export.Single)
+			fmt.Fprintf(&b, "- 导出验证：%v\n", st.Export.Verified)
+			if st.Export.AnswerDir != "" {
+				fmt.Fprintf(&b, "- 比赛交付：`%s`\n", st.Export.AnswerDir)
+			}
+			if st.Export.AnswerZip != "" {
+				fmt.Fprintf(&b, "- answer.zip：`%s`\n", st.Export.AnswerZip)
+			}
+			if st.Export.Failure != "" {
+				fmt.Fprintf(&b, "- 失败原因：%s\n", oneLine(st.Export.Failure, 400))
+			}
+		}
+
+		if st.Plan.DecisionReason != "" {
+			b.WriteString("\n## 诊断结论\n\n")
+			b.WriteString(st.Plan.DecisionReason)
+			b.WriteString("\n")
+		}
+		if st.Replans > 0 {
+			fmt.Fprintf(&b, "\n重规划：%d 次\n", st.Replans)
+		}
+	}
+
+	if len(st.PlanWarnings) > 0 {
+		b.WriteString("\n## 警告\n\n")
+		for _, w := range st.PlanWarnings {
+			fmt.Fprintf(&b, "- %s\n", w)
+		}
+	}
+	return writeText(filepath.Join(st.OutDir, "summary.md"), b.String())
+}
+
+// writeReportVerbose 是旧版的完整报告，保留给需要逐条探针的场景（当前未使用）。
+func writeReportVerbose(st *RunState) error {
 	if st == nil || st.OutDir == "" {
 		return nil
 	}

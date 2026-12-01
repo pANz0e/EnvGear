@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -36,8 +37,10 @@ var reForbiddenCopy = regexp.MustCompile(
 // 判断哪一步不该重放，本来就该由它做。
 type repairContext struct {
 	Attempt  int
+	Phase    string // build | runtime
 	Failure  string
 	Previous string
+	Observed string
 }
 
 // dockerfileTranslator 是「把事实翻译成 Dockerfile」的唯一入口。
@@ -90,10 +93,19 @@ func (p *dockerfileTranslator) translate(ctx context.Context, st *RunState,
 	if repair != nil {
 		var b strings.Builder
 		b.WriteString(user)
-		fmt.Fprintf(&b, "\n## 上一轮构建失败了（第 %d 轮），请修正\n\n", repair.Attempt)
-		b.WriteString("构建日志摘要：\n```\n")
-		b.WriteString(clipText(repair.Failure, 4000))
-		b.WriteString("\n```\n\n上一次你给出的 Dockerfile：\n```dockerfile\n")
+		if repair.Phase == "runtime" {
+			fmt.Fprintf(&b, "\n## 导出镜像能构建，但在里面跑验收失败了（第 %d 轮），请修正\n\n", repair.Attempt)
+			b.WriteString("验收实测输出：\n```\n")
+			b.WriteString(clipText(repair.Observed, 6000))
+			b.WriteString("\n```\n\n")
+			b.WriteString("这通常意味着 Dockerfile 漏掉了某个关键状态变更，或者 CMD/启动方式不对。\n")
+		} else {
+			fmt.Fprintf(&b, "\n## 上一轮构建失败了（第 %d 轮），请修正\n\n", repair.Attempt)
+			b.WriteString("构建日志摘要：\n```\n")
+			b.WriteString(clipText(repair.Failure, 4000))
+			b.WriteString("\n```\n\n")
+		}
+		b.WriteString("上一次你给出的 Dockerfile：\n```dockerfile\n")
 		b.WriteString(clipText(repair.Previous, 12000))
 		b.WriteString("\n```\n\n请基于上面的失败信息重写 Dockerfile。只输出新的 ```dockerfile 代码块。\n")
 		user = b.String()
@@ -131,9 +143,14 @@ func extractDockerfile(s string) string {
 
 // validateDockerfile 是唯一的硬校验：只查结构，不评判翻译质量。
 func validateDockerfile(text string, spec *exportSpec) error {
-	upper := strings.ToUpper(text)
-	if !strings.Contains(upper, "FROM ") {
+	from := firstFromImage(text)
+	if from == "" {
 		return fmt.Errorf("缺少 FROM")
+	}
+	if spec != nil && spec.Base != "" {
+		if normalizeImage(from) != normalizeImage(spec.Base) {
+			return fmt.Errorf("第一条 FROM 必须是基础镜像 %q，实际 %q", spec.Base, from)
+		}
 	}
 	if reForbiddenCopy.MatchString(text) {
 		return fmt.Errorf("出现了 COPY 依赖/产物目录（必须由 RUN 安装）")
@@ -144,7 +161,8 @@ func validateDockerfile(text string, spec *exportSpec) error {
 		allowed[m.CtxPath] = true
 	}
 	for _, line := range strings.Split(text, "\n") {
-		fields := strings.Fields(strings.TrimSpace(line))
+		trimmed := strings.TrimSpace(line)
+		fields := strings.Fields(trimmed)
 		if len(fields) < 3 {
 			continue
 		}
@@ -153,22 +171,232 @@ func validateDockerfile(text string, spec *exportSpec) error {
 			continue
 		}
 		src := strings.TrimPrefix(fields[1], "./")
-		if !strings.HasPrefix(src, "materials") {
+		if !strings.HasPrefix(src, "materials") && !strings.HasPrefix(src, "assets") {
 			return fmt.Errorf("COPY 源 %q 不在构建上下文允许的物料里", fields[1])
 		}
-		if len(allowed) > 0 && !allowed[fields[1]] {
+		if len(allowed) == 0 {
+			return fmt.Errorf("本容器没有声明任何可 COPY 的物料，不能 COPY %q", fields[1])
+		}
+		if !allowed[fields[1]] {
 			return fmt.Errorf("COPY 源 %q 不是本容器声明过的物料", fields[1])
+		}
+		// 外部提供的物料（例如判分只读挂载的官方 PoC）不允许 COPY 进镜像。
+		for _, m := range spec.Materials {
+			if !m.External {
+				continue
+			}
+			if strings.Contains(trimmed, m.Name) || (m.To != "" && strings.Contains(trimmed, m.To)) {
+				return fmt.Errorf("物料 %q 由外部提供，不允许 COPY 进镜像", m.Name)
+			}
 		}
 	}
 
-	// 有运行阶段命令时，必须给出容器启动方式。
-	needsCmd := len(spec.Runtime) > 0 || spec.MaterialOnly
-	if needsCmd && !strings.Contains(upper, "CMD ") && !strings.Contains(upper, "ENTRYPOINT ") &&
-		!inheritsInfraCmd(spec) {
+	// 冻结路径校验：只拒绝「写入冻结路径」的指令。
+	if spec != nil && len(spec.FrozenPaths) > 0 {
+		for _, line := range strings.Split(text, "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if writesFrozen(t, spec.FrozenPaths) {
+				return fmt.Errorf("Dockerfile 试图改动冻结路径：%q", t)
+			}
+		}
+	}
+
+	// 启动方式：
+	//   - project_run：必须有 CMD/ENTRYPOINT，否则 `docker compose up` 后容器立刻退出；
+	//   - cve_repro：判分器用 `--entrypoint sh` 跑官方 PoC，不依赖我们设置的 CMD；
+	//     允许继承基础镜像的入口（很多 CVE 镜像自带 `/entrypoint.sh` 常驻）。
+	needsCmd := false
+	if spec.TaskKind != "cve_repro" {
+		needsCmd = len(spec.Runtime) > 0 || spec.MaterialOnly || spec.OnlyObservations ||
+			strings.TrimSpace(spec.EntryCmd) != ""
+	}
+	hasStart := hasInstruction(text, "CMD") || hasInstruction(text, "ENTRYPOINT")
+	if needsCmd && !hasStart && !inheritsInfraCmd(spec) {
 		return fmt.Errorf("缺少 CMD/ENTRYPOINT：镜像必须有能让容器**常驻**的启动命令" +
 			"（数据库/缓存这类自带入口的镜像可以继承，其它镜像必须显式写）")
 	}
 	return nil
+}
+
+// hasInstruction 判断 Dockerfile 里是否真的有一行 CMD/ENTRYPOINT 指令。
+//
+// 不能用 strings.Contains：注释里的 "CMD/ENTRYPOINT inherited from base" 会让
+// 朴素匹配误以为写了启动命令（实测踩过，导出的镜像其实没有 CMD）。
+func hasInstruction(text, op string) bool {
+	op = strings.ToUpper(op)
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.ToUpper(strings.TrimSpace(line))
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, op+" ") || strings.HasPrefix(t, op+"[") {
+			return true
+		}
+	}
+	return false
+}
+
+// firstFromImage 返回第一条 FROM 的镜像名（去掉 AS 别名）。
+func firstFromImage(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		up := strings.ToUpper(t)
+		if !strings.HasPrefix(up, "FROM ") {
+			continue
+		}
+		rest := strings.TrimSpace(t[len("FROM "):])
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			return ""
+		}
+		return fields[0]
+	}
+	return ""
+}
+
+// normalizeImage 用于比较镜像名（大小写与 docker.io 前缀不敏感）。
+func normalizeImage(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimPrefix(s, "docker.io/")
+	if strings.HasPrefix(s, "library/") {
+		s = strings.TrimPrefix(s, "library/")
+	}
+	return s
+}
+
+// writesFrozen 判断一条 Dockerfile 指令是否把「写操作」落在冻结路径上。
+//
+// 只看目标，不看来源：`ln -sf /app/build/programs/sndfile-info /usr/local/bin/x`
+// 只是在 /usr/local/bin 建链接，允许；`rm -rf /app/x` 才是改冻结区。
+func writesFrozen(line string, frozen []string) bool {
+	fields := splitWords(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return false
+	}
+	op := strings.ToUpper(fields[0])
+	if op == "COPY" || op == "ADD" {
+		if len(fields) < 2 {
+			return false
+		}
+		return underAny(frozen, fields[len(fields)-1])
+	}
+	if op != "RUN" {
+		return false
+	}
+	script := strings.TrimSpace(line[len("RUN"):])
+	return scriptWritesFrozen(script, frozen, 0)
+}
+
+func scriptWritesFrozen(script string, frozen []string, depth int) bool {
+	if depth > 3 {
+		return false
+	}
+	for _, seg := range splitShellSegments(script) {
+		fields := splitWords(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		// 写重定向：`> target` / `>> target`
+		for i, f := range fields {
+			if (f == ">" || f == ">>") && i+1 < len(fields) {
+				if underAny(frozen, fields[i+1]) {
+					return true
+				}
+			}
+			if strings.HasPrefix(f, ">") && len(f) > 1 && f != ">&1" {
+				if underAny(frozen, strings.TrimPrefix(f, ">")) {
+					return true
+				}
+			}
+		}
+		// 跳过环境变量赋值与包装命令，取真正的命令词。
+		i := 0
+		for i < len(fields) && (isEnvAssign(fields[i]) || isWrapper(fields[i])) {
+			i++
+		}
+		if i >= len(fields) {
+			continue
+		}
+		cmd := filepath.Base(fields[i])
+		args := fields[i+1:]
+		switch cmd {
+		case "sh", "bash", "ash", "dash":
+			if idx := indexOfDashC(args); idx >= 0 && idx+1 < len(args) {
+				if scriptWritesFrozen(args[idx+1], frozen, depth+1) {
+					return true
+				}
+			}
+		case "rm", "chmod", "chown", "truncate", "mkdir", "touch", "tee":
+			for _, a := range args {
+				if isPathLike(a) && underAny(frozen, a) {
+					return true
+				}
+			}
+		case "sed":
+			for _, a := range args {
+				if strings.HasPrefix(a, "-i") || strings.HasPrefix(a, "--in-place") {
+					for _, b := range args {
+						if isPathLike(b) && underAny(frozen, b) {
+							return true
+						}
+					}
+				}
+			}
+		case "mv", "cp", "ln", "install":
+			// 最后一个路径参数是目标；`ln -s src dst` 只看 dst。
+			var dest string
+			for _, a := range args {
+				if isPathLike(a) && !strings.HasPrefix(a, "-") {
+					dest = a
+				}
+			}
+			if dest != "" && underAny(frozen, dest) {
+				return true
+			}
+		case "dd":
+			for _, a := range args {
+				if strings.HasPrefix(a, "of=") && underAny(frozen, strings.TrimPrefix(a, "of=")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isWrapper(tok string) bool {
+	switch tok {
+	case "sudo", "time", "exec", "command", "nohup", "setsid", "env", "stdbuf":
+		return true
+	}
+	return false
+}
+
+func isPathLike(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.Contains(s, "/")
+}
+
+func underAny(frozen []string, p string) bool {
+	p = strings.TrimSpace(strings.Trim(p, `"'`))
+	if p == "" {
+		return false
+	}
+	for _, f := range frozen {
+		f = strings.TrimSuffix(strings.TrimSpace(f), "/")
+		if f == "" {
+			continue
+		}
+		if p == f || strings.HasPrefix(p, f+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // clipText 截断过长文本，保留头尾。

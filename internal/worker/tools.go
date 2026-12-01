@@ -109,7 +109,7 @@ func (t *ShellTool) Description() string {
 		"**完整输出会落盘**，摘要不够时用 read_log / grep_log 读全文。"+
 		"命令之间不共享环境变量：需要的话用绝对路径或显式 source。"+
 		"必须用 kind 标明这条命令是在**改变环境**（build）还是在**只看一眼**（probe）："+
-		"只有 build 命令会被写进最终的镜像构建配方。", t.container)
+		"所有成功命令都会被记录并交给导出翻译；kind 帮助它判断哪些改变了最终状态。", t.container)
 }
 
 func (t *ShellTool) Schema() string {

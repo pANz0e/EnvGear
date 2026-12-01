@@ -10,12 +10,14 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,11 +36,16 @@ type Service struct {
 	Name    string
 	Image   string
 	Command []string
-	WorkDir string
-	Env     map[string]string
-	CPUs    float64
-	Memory  string // 形如 "2Gi" / "512Mi" / "1g"
-	Ports   []PublishedPort
+	// Entrypoint 可选：覆盖镜像自带的 ENTRYPOINT。空壳容器显式使用
+	// ["/bin/sh","-c"] + ["sleep infinity"]，避免镜像的 ENTRYPOINT 把
+	// sleep 当成脚本文件名（实测 `ENTRYPOINT ["sh"]` + `command: sleep infinity`
+	// 会执行 `sh sleep infinity` 并立即退出）。
+	Entrypoint []string
+	WorkDir    string
+	Env        map[string]string
+	CPUs       float64
+	Memory     string // 形如 "2Gi" / "512Mi" / "1g"
+	Ports      []PublishedPort
 	// DependsOn 是启动顺序依赖（compose 的 depends_on），只保证「先启动」，
 	// 不保证「已就绪」——就绪仍由 ready_probe 判定。
 	DependsOn []string
@@ -119,6 +126,7 @@ type composeFile struct {
 type composeService struct {
 	Image         string            `yaml:"image"`
 	ContainerName string            `yaml:"container_name"`
+	Entrypoint    []string          `yaml:"entrypoint,omitempty"`
 	Command       []string          `yaml:"command,omitempty"`
 	WorkingDir    string            `yaml:"working_dir,omitempty"`
 	Environment   map[string]string `yaml:"environment,omitempty"`
@@ -150,6 +158,7 @@ func buildCompose(topo Topology) *composeFile {
 		svc := composeService{
 			Image:         s.Image,
 			ContainerName: ContainerName(topo.Project, s.Name),
+			Entrypoint:    s.Entrypoint,
 			Command:       s.Command,
 			WorkingDir:    s.WorkDir,
 			Environment:   s.Env,
@@ -160,7 +169,14 @@ func buildCompose(topo Topology) *composeFile {
 		}
 		if len(svc.Command) == 0 {
 			// 空壳常驻：容器生命周期与命令生命周期解耦，worker 后续用 exec 在里面干活。
-			svc.Command = []string{"sleep", "infinity"}
+			//
+			// 必须显式给出 ENTRYPOINT。只写 command 会保留镜像自带的 ENTRYPOINT，
+			// 例如基础镜像 `ENTRYPOINT ["sh"]` + `CMD ["-c","sleep 600"]` 时，
+			// compose 的 `command: ["sleep","infinity"]` 会变成 `sh sleep infinity`
+			// ——sh 把 sleep 当成脚本文件名，容器立刻退出，prepare 的物料复制
+			// 就会报「container is not running」。
+			svc.Entrypoint = []string{"/bin/sh", "-c"}
+			svc.Command = []string{"sleep infinity"}
 		}
 
 		for _, p := range s.Ports {
@@ -237,7 +253,51 @@ func (c *ControlPlane) Prepare(ctx context.Context, topo Topology) error {
 	if _, err := run(ctx, c.bin(), "compose", "-p", topo.Project, "-f", path, "up", "-d", "--remove-orphans"); err != nil {
 		return fmt.Errorf("docker compose up 失败: %w", err)
 	}
+	// 启动后立刻确认容器真的在跑。镜像自带 ENTRYPOINT 时，只覆盖 CMD 很容易
+	// 得到一个「创建成功但立即退出」的容器；等到复制物料时才报错会把原因藏起来。
+	for _, s := range topo.Services {
+		name := ContainerName(topo.Project, s.Name)
+		if !c.WaitRunning(ctx, name, 15*time.Second) {
+			logs := c.Logs(ctx, name, 30)
+			return fmt.Errorf("容器 %s 启动后没有保持运行（镜像 %s）。docker logs 末尾:\n%s\n"+
+				"提示：如果镜像自带 ENTRYPOINT，空壳容器需要显式覆盖 entrypoint。",
+				name, s.Image, logs)
+		}
+	}
 	return nil
+}
+
+// WaitRunning 等待容器进入运行状态。
+func (c *ControlPlane) WaitRunning(ctx context.Context, name string, timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if running, err := c.Running(ctx, name); err == nil && running {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// Logs 返回容器日志末尾若干行，用于解释启动失败。
+func (c *ControlPlane) Logs(ctx context.Context, name string, tail int) string {
+	if tail <= 0 {
+		tail = 30
+	}
+	out, err := run(ctx, c.bin(), "logs", "--tail", strconv.Itoa(tail), name)
+	if err != nil && strings.TrimSpace(out) == "" {
+		return err.Error()
+	}
+	return strings.TrimSpace(out)
 }
 
 // Up 在已存在 compose 文件的情况下重新拉起（回滚后使用）。
@@ -369,6 +429,10 @@ func (c *ControlPlane) EnvValue(ctx context.Context, containerName, name string)
 func (c *ControlPlane) CopyTo(ctx context.Context, containerName, hostPath, target string) error {
 	if strings.TrimSpace(hostPath) == "" || strings.TrimSpace(target) == "" {
 		return fmt.Errorf("物料复制参数不完整（hostPath=%q target=%q）", hostPath, target)
+	}
+	if running, err := c.Running(ctx, containerName); err == nil && !running {
+		return fmt.Errorf("容器 %s 不在运行状态，无法复制物料。docker logs 末尾:\n%s",
+			containerName, c.Logs(ctx, containerName, 20))
 	}
 	info, err := os.Stat(hostPath)
 	if err != nil {
@@ -731,6 +795,160 @@ func (c *ControlPlane) BuildAndUp(ctx context.Context, project, composeFile stri
 			strings.Join(args, " "), err, clip(out, 6000))
 	}
 	return out, nil
+}
+
+// -----------------------------------------------------------------------------
+// 单容器产物：不需要 compose 的构建与运行
+// -----------------------------------------------------------------------------
+
+// BuildImage 用给定的构建上下文构建一个镜像。
+//
+// noNetwork 为 true 时加 `--network=none`：比赛规则要求构建阶段也不能假设联网，
+// 用它可以在交付前把「偷偷联网装依赖」的 Dockerfile 直接拦下来。
+func (c *ControlPlane) BuildImage(ctx context.Context, contextDir, tag, dockerfile string,
+	noNetwork bool, timeout time.Duration) (string, error) {
+	if strings.TrimSpace(contextDir) == "" {
+		return "", fmt.Errorf("构建上下文为空")
+	}
+	if strings.TrimSpace(tag) == "" {
+		return "", fmt.Errorf("镜像标签为空")
+	}
+	args := []string{"build", "-t", tag}
+	if dockerfile != "" {
+		args = append(args, "-f", dockerfile)
+	}
+	if noNetwork {
+		args = append(args, "--network=none")
+	}
+	args = append(args, contextDir)
+
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	bctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := run(bctx, c.bin(), args...)
+	if err != nil {
+		if bctx.Err() == context.DeadlineExceeded {
+			return out, fmt.Errorf("docker build 超过 %s 未完成", timeout)
+		}
+		return out, fmt.Errorf("docker build 失败: %w", err)
+	}
+	return out, nil
+}
+
+// BindMount 是单容器运行时的一个只读/读写绑定。
+type BindMount struct {
+	HostPath      string
+	ContainerPath string
+	ReadOnly      bool
+}
+
+// RunSpec 是单容器启动参数。
+type RunSpec struct {
+	Name       string
+	Image      string
+	WorkDir    string
+	Env        map[string]string
+	Entrypoint []string
+	Command    []string
+	Mounts     []BindMount
+	NoNetwork  bool
+	AutoRemove bool
+}
+
+// RunDetached 启动一个后台容器（用于单容器导出验证）。
+func (c *ControlPlane) RunDetached(ctx context.Context, spec RunSpec) error {
+	if strings.TrimSpace(spec.Image) == "" {
+		return fmt.Errorf("镜像为空")
+	}
+	if spec.Name != "" {
+		_ = c.RemoveContainer(ctx, spec.Name)
+	}
+	args := []string{"run", "-d"}
+	if spec.Name != "" {
+		args = append(args, "--name", spec.Name)
+	}
+	if spec.AutoRemove {
+		args = append(args, "--rm")
+	}
+	if spec.NoNetwork {
+		args = append(args, "--network", "none")
+	}
+	if spec.WorkDir != "" {
+		args = append(args, "-w", spec.WorkDir)
+	}
+	for _, k := range sortedEnvKeys(spec.Env) {
+		args = append(args, "-e", k+"="+spec.Env[k])
+	}
+	for _, m := range spec.Mounts {
+		if m.HostPath == "" || m.ContainerPath == "" {
+			continue
+		}
+		v := m.HostPath + ":" + m.ContainerPath
+		if m.ReadOnly {
+			v += ":ro"
+		}
+		args = append(args, "-v", v)
+	}
+	if len(spec.Entrypoint) > 0 {
+		args = append(args, "--entrypoint", spec.Entrypoint[0])
+	}
+	args = append(args, spec.Image)
+	if len(spec.Entrypoint) > 1 {
+		args = append(args, spec.Entrypoint[1:]...)
+	}
+	if len(spec.Command) > 0 {
+		args = append(args, spec.Command...)
+	}
+	out, err := run(ctx, c.bin(), args...)
+	if err != nil {
+		return fmt.Errorf("docker run 失败: %w；输出: %s", err, clip(out, 2000))
+	}
+	return nil
+}
+
+// ExecContainer 在容器内执行命令并返回合并输出与退出码。
+//
+// 它用于导出验证与调度器的只读检查：非零退出码是正常观测，不是 Go error。
+func (c *ControlPlane) ExecContainer(ctx context.Context, name, cmd string, timeout time.Duration) (string, int, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	ectx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	command := exec.CommandContext(ectx, c.bin(), "exec", name, "sh", "-lc", cmd)
+	out, err := command.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if ectx.Err() == context.DeadlineExceeded {
+		return text, -1, fmt.Errorf("docker exec 超过 %s 未完成", timeout)
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return text, exitErr.ExitCode(), nil
+		}
+		return text, -1, fmt.Errorf("docker exec 无法执行（容器 %s 可能未运行）: %w", name, err)
+	}
+	return text, 0, nil
+}
+
+// RemoveContainer 删除容器（不存在时忽略）。
+func (c *ControlPlane) RemoveContainer(ctx context.Context, name string) error {
+	out, err := run(ctx, c.bin(), "rm", "-f", name)
+	if err != nil && !strings.Contains(strings.ToLower(out), "no such container") {
+		return err
+	}
+	return nil
+}
+
+func sortedEnvKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // CopyFrom 把容器里的一个目录/文件复制到宿主机（导出时捕获派生目录用）。

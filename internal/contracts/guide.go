@@ -194,6 +194,12 @@ type Task struct {
 	ID      string `json:"id" yaml:"id"`
 	Kind    string `json:"kind" yaml:"kind"` // cve_repro | project_run
 	Summary string `json:"summary" yaml:"summary"`
+	// FrozenPaths 是题目规定不能改动的路径（比赛环境通常写 /app）。
+	// 导出时会被交给翻译模型，并在硬校验里拒绝明显写入这些路径的指令。
+	FrozenPaths []string `json:"frozen_paths,omitempty" yaml:"frozen_paths,omitempty"`
+	// Submission 说明交付物的形态。空值表示普通交付；
+	// incremental_dockerfile 表示比赛要求的「从基础镜像开始的增量 Dockerfile」。
+	Submission string `json:"submission,omitempty" yaml:"submission,omitempty"`
 	// CVE 仅 kind=cve_repro 时出现；project_run 时必须为空。
 	CVE *CVETask `json:"cve,omitempty" yaml:"cve,omitempty"`
 	// Project 仅 kind=project_run 时出现；cve_repro 时必须为空。
@@ -259,8 +265,11 @@ type Mount struct {
 	Readonly *bool  `json:"readonly,omitempty" yaml:"readonly,omitempty"`
 	SHA256   string `json:"sha256,omitempty" yaml:"sha256,omitempty"`
 	// Origin 说明物料来源：user（用户提供的源码/文件）或 fetched（规划期从外部取得）。
-	Origin string  `json:"origin" yaml:"origin"`
-	Check  []Probe `json:"check,omitempty" yaml:"check,omitempty"`
+	Origin string `json:"origin" yaml:"origin"`
+	// External 表示这份物料在判分/运行时由外部提供（例如比赛官方 PoC 以只读方式
+	// 挂载到 /poc），**不要 COPY 进镜像**。运行时仍会被复制进容器。
+	External bool    `json:"external,omitempty" yaml:"external,omitempty"`
+	Check    []Probe `json:"check,omitempty" yaml:"check,omitempty"`
 }
 
 // IsReadonly 返回该物料声明的只读标记（未配置时视为 true）。\n//\n// 注意：这个标记**不再用来改容器内权限**——物料是副本，宿主机原目录不会被动到。
