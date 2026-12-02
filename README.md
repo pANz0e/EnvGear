@@ -44,8 +44,8 @@ go run ./cmd/envgear resume --run runs/task-0103
 # 7. 只想重跑导出相关阶段（调试翻译）
 go run ./cmd/envgear reexport --run runs/task-0103 --phases export,verify-export
 
-# 8. 没有模型 / 想复现固定流程时，退回原流水线
-go run ./cmd/envgear run --task-file task.txt --scheduler pipeline
+# 8. 需要 LLM 调度器观察/调试时（默认是确定性 DAG）
+go run ./cmd/envgear run --task-file task.txt --scheduler llm
 ```
 
 源码 / PoC 的位置**不需要额外参数**：直接写在任务描述里（「源码在 `D:\proj\foo`」「PoC 我放在 `E:\poc.jar`」），
@@ -209,21 +209,26 @@ runs/<任务标识>/
 
 ## 调度架构
 
-默认由 **LLM 调度器**驱动，而不是固定顺序调用阶段：
+**默认是确定性的 DAG 流水线**，不是 LLM 调度器：
 
 ```
-scheduler（长会话，上下文贯穿整个任务）
-   ├── inspect / container_exec / container_logs   ← 看事实
-   ├── run_planner   → planner 探索 + 产出指南
-   ├── run_prepare   → 起容器 + 复制物料
-   ├── run_execute   → worker 按 DAG 执行检查点
-   ├── run_verify    → 任务级验收（也可跑自定义验证）
-   ├── run_export    → Dockerfile（单容器）/ + compose（多容器）
-   ├── run_verify_export → 构建 + 启动 + 在导出环境再验收
-   └── finish        → 成功必须同时满足验收与导出验证
+planner → prepare → execute → verify → export → verify-export
+   ↓         ↓         ↓         ↓        ↓           ↓
+  计划     起容器+放料  DAG 派发  任务级验收  翻译/交付   导出物能起来
+                                 （四态+测试）  Dockerfile  且验收仍通过
 ```
 
-调度器的每次模型请求、工具调用、完整上下文都会落盘：
+- 每个阶段只实现 `PipelinePhase`，由 `Scheduler` 按顺序调用，互不直接调用；
+- `execute` 内部用 `StageGraph` 管理 DAG：直接前驱全部满足才派发，同容器串行、跨容器并行；
+- 多容器的启动依赖由 `start_after` / DAG 推导，导出时写进 compose；
+- 检查点失败时先重试（最多 2 轮），仍失败才做一次局部重规划，避免长尾。
+
+**LLM 调度器是可选项**（`scheduler.mode: llm` 或 `--scheduler llm`），保留给需要
+“人在环上”观察/调试的场景：它用一个长会话智能体调用同样六个阶段工具，并决定
+何时重试/重规划/结束。默认不启用，原因是实测中它会重复调用 `run_export`/`run_prepare`、
+被只读工具权限拒绝，并且显著拉长任务时长。
+
+启用 LLM 调度器时，它的每次请求、工具调用、完整上下文都会落盘：
 
 ```
 runs/<id>/scheduler/
@@ -234,9 +239,6 @@ runs/<id>/scheduler/
 ├── decision.json      最终结论（success/failed + 依据）
 └── usage.json         token 统计
 ```
-
-`--scheduler pipeline` 可以退回原来的固定六阶段流水线（调试或没有模型时）。
-六个阶段仍然只实现 `PipelinePhase` 接口，不互相调用；LLM 调度器只是换了一个「决定顺序的人」。
 
 ### 阶段的职责
 
@@ -570,7 +572,15 @@ go run ./cmd/envgear run --task "..." --provider glm
 - **镜像声明的 `VOLUME` 路径（例如 `/tmp`）不在 `docker commit` 快照里**：回滚到快照会丢失
   该路径下的改动。导出的 Dockerfile 用 `RUN` 固定这些改动，所以交付物不受影响；
   但执行期如果在「删除污染目录」之后发生回滚，相关检查点可能需要重跑。
-- **planner 有探索硬上限**：默认 30 步；到点后用一个**没有工具**的修复会话把已有分析整理成计划 JSON。
+- **planner 有探索硬上限**：默认 30 步、6 分钟；到点后用一个**没有工具**的修复会话把已有分析整理成计划 JSON。
   这是为了避免模型在规划期反复构建/反汇编，把墙钟耗尽后输出不完整计划。
+- **worker 会收到 planner 的已确认事实与本容器成功命令历史**，冷重启时也会带上；
+  检查点是验收标准而不是执行脚本，worker 可以选择自己的实现方式。
+- **`--cleanup` 会回收任务相关的全部资源**：运行期/导出容器、快照镜像、导出镜像、
+  名字包含任务标识的临时探索镜像、运行期与导出网络。`answer/` 与日志保留。
+- **exec 输出直接写文件，不走 stdio 管道**；超时/取消时杀整个进程组，避免孙子进程
+  占着管道让上层永远等 EOF。
+- **导出校验允许 COPY 物料目录的子路径**（例如 `COPY assets/src/seed.sql`），
+  并能正确跳过 RUN heredoc/续行里的伪指令。
 - 规划期会把网络失败并入规划失败；补偿是规划无副作用，可整体重试。
 - DuckDuckGo 自带检索是 best-effort，生产环境建议配 SearXNG。

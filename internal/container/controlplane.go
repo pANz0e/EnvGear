@@ -664,6 +664,97 @@ func (c *ControlPlane) RemoveImages(ctx context.Context, tags []string) []string
 	return failed
 }
 
+// ListImages 返回本地镜像名（repo:tag），跳过 <none>:<none>。
+func (c *ControlPlane) ListImages(ctx context.Context) []string {
+	out, err := run(ctx, c.bin(), "images", "--format", "{{.Repository}}:{{.Tag}}")
+	if err != nil {
+		return nil
+	}
+	var list []string
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" || strings.HasPrefix(name, "<none>") {
+			continue
+		}
+		list = append(list, name)
+	}
+	return list
+}
+
+// ListNetworks 返回本地网络名。
+func (c *ControlPlane) ListNetworks(ctx context.Context) []string {
+	out, err := run(ctx, c.bin(), "network", "ls", "--format", "{{.Name}}")
+	if err != nil {
+		return nil
+	}
+	var list []string
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			list = append(list, name)
+		}
+	}
+	return list
+}
+
+// ListContainers 返回全部容器名（含已停止）。
+func (c *ControlPlane) ListContainers(ctx context.Context) []string {
+	out, err := run(ctx, c.bin(), "ps", "-a", "--format", "{{.Names}}")
+	if err != nil {
+		return nil
+	}
+	var list []string
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			list = append(list, name)
+		}
+	}
+	return list
+}
+
+// RemoveImagesByPrefix 删除名字以 prefix 开头的镜像，返回删除失败的名字。
+func (c *ControlPlane) RemoveImagesByPrefix(ctx context.Context, prefix string) []string {
+	return c.RemoveImagesMatching(ctx, func(name string) bool { return strings.HasPrefix(name, prefix) })
+}
+
+// RemoveImagesMatching 删除满足 match 的镜像。
+func (c *ControlPlane) RemoveImagesMatching(ctx context.Context, match func(string) bool) []string {
+	var tags []string
+	for _, name := range c.ListImages(ctx) {
+		if match(name) {
+			tags = append(tags, name)
+		}
+	}
+	return c.RemoveImages(ctx, tags)
+}
+
+// RemoveNetworksByPrefix 删除名字以 prefix 开头的网络。
+func (c *ControlPlane) RemoveNetworksByPrefix(ctx context.Context, prefix string) []string {
+	var failed []string
+	for _, name := range c.ListNetworks(ctx) {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if _, err := run(ctx, c.bin(), "network", "rm", name); err != nil {
+			failed = append(failed, name)
+		}
+	}
+	return failed
+}
+
+// RemoveContainersByPrefix 删除名字以 prefix 开头的容器。
+func (c *ControlPlane) RemoveContainersByPrefix(ctx context.Context, prefix string) []string {
+	var failed []string
+	for _, name := range c.ListContainers(ctx) {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		if err := c.RemoveContainer(ctx, name); err != nil {
+			failed = append(failed, name)
+		}
+	}
+	return failed
+}
+
 // Running 判断容器是否在运行。
 func (c *ControlPlane) Running(ctx context.Context, name string) (bool, error) {
 	out, err := run(ctx, c.bin(), "inspect", "-f", "{{.State.Running}}", name)

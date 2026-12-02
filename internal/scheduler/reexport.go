@@ -118,6 +118,13 @@ func loadRecipe(path string) (*Recipe, error) {
 func (s *Scheduler) RunPhases(ctx context.Context, st *RunState, names ...string) error {
 	closeLog := s.attachLLMLog(st)
 	defer closeLog()
+	if s.opts.Cleanup {
+		defer func() {
+			if st != nil && st.Control != nil {
+				s.cleanupContainer(ctx, st, st.Log)
+			}
+		}()
+	}
 	want := map[string]bool{}
 	for _, n := range names {
 		want[n] = true

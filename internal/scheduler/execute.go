@@ -160,6 +160,7 @@ func (e *ExecutePhase) buildWorker(st *RunState, target string) (*worker.Worker,
 		}
 		spec.PeerAliases = append(spec.PeerAliases, fmt.Sprintf("%s（:%d）", alias, l.Port))
 	}
+	spec.PlanFacts = planFactsForContainer(st.Plan, target)
 
 	rt := e.cfg.Tools.Runtime
 	logRoot := filepath.Join(st.OutDir, "workers", safeName(target))
@@ -173,7 +174,7 @@ func (e *ExecutePhase) buildWorker(st *RunState, target string) (*worker.Worker,
 		Client:         llmlog.Wrap(newLLMClient(e.cfg, e.resolved), st.LLMLog, "worker/"+target),
 		Prompts:        e.prompts,
 		Registry:       reg,
-		MaxSteps:       e.cfg.Agent.MaxSteps,
+		MaxSteps:       workerMaxSteps(e.cfg.Agent.MaxSteps),
 		MaxContextChar: e.cfg.ContextCharsFor(e.resolved.Provider),
 		KeepRecent:     e.cfg.Agent.KeepRecentMsgs,
 		MaxRetries:     e.cfg.Agent.RetriesValue(),
@@ -318,17 +319,31 @@ func (e *ExecutePhase) dispatch(ctx context.Context, st *RunState, graph *contra
 
 // stageRounds 决定一个 stage 允许的重试轮次：计划里写明优先，否则用运行侧默认。
 func (e *ExecutePhase) stageRounds(s *contracts.Stage) int {
-	if s.Retries > 0 {
-		return s.Retries
+	rounds := s.Retries
+	if rounds <= 0 {
+		rounds = e.cfg.Tools.Runtime.StageMaxRounds
 	}
-	if e.cfg.Tools.Runtime.StageMaxRounds > 0 {
-		return e.cfg.Tools.Runtime.StageMaxRounds
+	if rounds <= 0 {
+		rounds = 1
 	}
-	return 1
+	// 单 stage 最多 2 轮：第 2 轮带冷重启 + 失败事实；再失败就交给重规划，
+	// 不要在同一环境上盲试 3~4 轮（真实任务里这是最大的长尾来源之一）。
+	if rounds > 2 {
+		rounds = 2
+	}
+	return rounds
+}
+
+// workerMaxSteps 给 worker 一个独立步数上限，避免它在单个 stage 里烧掉 120 步。
+func workerMaxSteps(configured int) int {
+	if configured <= 0 || configured > 60 {
+		return 60
+	}
+	return configured
 }
 
 // maxSameSignature 是「同一失败签名连续出现几次就停止盲试」的阈值。
-const maxSameSignature = 3
+const maxSameSignature = 2
 
 // runStage 执行一个里程碑。
 //
@@ -359,6 +374,12 @@ func (e *ExecutePhase) runStage(ctx context.Context, st *RunState, graph *contra
 		runHint = p.RunHint
 	}
 	cmdBudget := st.Plan.Guide.Budget.MaxCmdsPerStage
+	// 计划里的命令预算常常写得过紧（示例值是 40），worker 做到一半就被迫收尾，
+	// 反而把验证留给了下一轮。这里给一个下限，与 worker 的步数上限对齐；
+	// 计划显式写更小值也不再采纳。
+	if cmdBudget > 0 && cmdBudget < 60 {
+		cmdBudget = 60
+	}
 
 	cur := w
 	var (
@@ -381,6 +402,7 @@ func (e *ExecutePhase) runStage(ctx context.Context, st *RunState, graph *contra
 			Attempt:     attempt,
 			MaxAttempts: maxRounds,
 			RunHint:     runHint,
+			PriorWork:   st.priorWorkFor(target, id),
 		}
 
 		// 第 2 轮起：回滚 → 收集事实 → 换冷重启的 worker。
@@ -662,6 +684,114 @@ func (e *ExecutePhase) saveWorkerArtifacts(st *RunState, target, stageID string,
 		_ = os.WriteFile(filepath.Join(dir, "stage-"+safeName(stageID)+".md"),
 			[]byte(res.Answer+"\n"), 0o644)
 	}
+}
+
+// planFactsForContainer 渲染 planner 已经确认的容器级事实。
+//
+// 这段会随每次 stage 派发传给 worker，目的不是限制它，而是**减少重复探索**：
+// planner 已经读过镜像、跑过 PoC、确认过根因，worker 不该再从零做一遍。
+func planFactsForContainer(plan *contracts.Plan, container string) string {
+	if plan == nil {
+		return ""
+	}
+	g := &plan.Guide
+	var b strings.Builder
+	fmt.Fprintf(&b, "- 任务类型：%s\n", g.Task.Kind)
+	if g.Task.Summary != "" {
+		fmt.Fprintf(&b, "- 目标：%s\n", oneLine(g.Task.Summary, 500))
+	}
+	if g.Task.CVE != nil {
+		fmt.Fprintf(&b, "- 漏洞：%s（%s %s）\n", g.Task.CVE.ID, g.Task.CVE.Component, g.Task.CVE.VulnerableVersion)
+		if g.Task.CVE.TriggerPrecondition != "" {
+			fmt.Fprintf(&b, "- 触发前提：%s\n", oneLine(g.Task.CVE.TriggerPrecondition, 500))
+		}
+	}
+	if len(g.Task.FrozenPaths) > 0 {
+		fmt.Fprintf(&b, "- 冻结路径（不能修改）：%s\n", strings.Join(g.Task.FrozenPaths, "、"))
+	}
+	for _, c := range g.Containers {
+		if c.Name != container {
+			continue
+		}
+		fmt.Fprintf(&b, "- 本容器：%s（镜像 %s，工作目录 %s）\n", c.Name, c.Image, c.Workdir)
+	}
+	for _, m := range g.Mounts {
+		if m.Container != container {
+			continue
+		}
+		ext := ""
+		if m.External {
+			ext = "，外部提供（镜像里不包含它）"
+		}
+		fmt.Fprintf(&b, "- 物料：%s → %s%s\n", m.Name, m.To, ext)
+	}
+	if plan.DecisionReason != "" {
+		fmt.Fprintf(&b, "- 规划器诊断：%s\n", oneLine(plan.DecisionReason, 900))
+	}
+	if len(plan.Assumptions) > 0 {
+		b.WriteString("- 关键假设：\n")
+		for i, a := range plan.Assumptions {
+			if i >= 6 {
+				break
+			}
+			fmt.Fprintf(&b, "  - %s（依据：%s）\n", oneLine(a.What, 300), oneLine(a.Why, 300))
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// priorWorkFor 渲染本容器此前成功执行过的命令与检查点结论。
+//
+// 长会话 worker 本来记得这些；但冷重启（第 2 轮起）只有失败事实，没有成功历史。
+// 把成功历史带上，可以避免它重新装依赖、重新改配置。
+func (st *RunState) priorWorkFor(container, currentStage string) string {
+	if st == nil || st.Recipe == nil {
+		return ""
+	}
+	var cmds []string
+	for _, e := range st.Recipe.Entries() {
+		if e.Container != container || e.Stage == currentStage {
+			continue
+		}
+		line := fmt.Sprintf("- [%s/%s] `%s`", e.Stage, e.Phase, oneLine(e.Command, 280))
+		if e.Purpose != "" {
+			line += "（" + oneLine(e.Purpose, 120) + "）"
+		}
+		cmds = append(cmds, line)
+	}
+	if len(cmds) > 40 {
+		cmds = cmds[len(cmds)-40:]
+	}
+	var b strings.Builder
+	if len(cmds) > 0 {
+		b.WriteString("已成功执行：\n")
+		b.WriteString(strings.Join(cmds, "\n"))
+		b.WriteString("\n")
+	}
+	// 之前检查点留下的结论（最多 3 个）。
+	var notes []string
+	if st.Plan != nil {
+		dir := filepath.Join(st.OutDir, "workers", safeName(container))
+		for _, s := range st.Plan.Guide.Stages {
+			if s.Container != container || s.ID == currentStage {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "stage-"+safeName(s.ID)+".md"))
+			if err != nil {
+				continue
+			}
+			notes = append(notes, fmt.Sprintf("### %s\n%s", s.ID, oneLine(string(raw), 800)))
+		}
+	}
+	if len(notes) > 3 {
+		notes = notes[len(notes)-3:]
+	}
+	if len(notes) > 0 {
+		b.WriteString("\n之前检查点的结论：\n")
+		b.WriteString(strings.Join(notes, "\n\n"))
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // safeName 把名字清洗成可用作目录名的字符串。

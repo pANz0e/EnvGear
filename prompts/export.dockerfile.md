@@ -35,7 +35,11 @@
   `dist`、`target`、`build/`、包管理器缓存等。依赖必须由 `RUN` 真正安装出来。
 - 事实清单里会标记「外部提供，不要 COPY」的物料（例如判分时只读挂载的官方 PoC）。
   这些物料不能在 Dockerfile 里 COPY；它们在运行时由外部挂载。
-- `COPY` 的源只能写事实清单里给出的物料路径，写别的一律无效。
+- `COPY` 的源只能写事实清单里给出的物料路径（可以使用物料目录下的**子路径**，
+  例如物料是 `assets/src` 时可以 `COPY assets/src/seed.sql`）。
+- worker 在容器里临时生成、且**没有**在事实清单里声明为物料的文件（例如
+  `/src/environment/Dockerfile`、临时 SQL/脚本），**不要 COPY**。
+  这类内容请用 `RUN` + heredoc / base64 内联，或者证明它本来就在基础镜像里。
 
 ## 三、命令怎么翻译
 
@@ -58,6 +62,11 @@
 - `CMD` 必须让容器**常驻**：
   - 后台化启动（`&`、`nohup`、`daemonize`）要改造成前台常驻（`daemon off`、`--foreground`）。
   - 如果服务需要先做迁移/写配置，可以串在 `CMD` 前面，但最后 exec 的必须是服务进程。
+- **如果原环境通过修改 entrypoint / `apache2-foreground` / keepalive 脚本来让容器常驻，
+  Dockerfile 必须包含这些修改**。真实案例：task-0271 的修复包括把 apache2-foreground
+  改成后台启动 + 前台 keepalive；导出时漏掉它，镜像启动后容器直接退出，验收报
+  `container is not running`。
+- 导出验证失败时，先看 `docker logs` 里容器为什么退出；不要只改验收命令。
 - **数据库/缓存这类镜像自带启动入口**（postgres、mysql、redis、mongo 等）：可以不写 `CMD`，
   用一行 `#` 注释说明「继承镜像 CMD」。
 - **「跑完就退出」的命令绝不能当 `CMD`**：镜像起来立刻结束，用户没法复现任何东西。

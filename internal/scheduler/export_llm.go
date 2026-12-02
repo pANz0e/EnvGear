@@ -71,19 +71,21 @@ func (p *dockerfileTranslator) translate(ctx context.Context, st *RunState,
 
 	ag, err := agent.New(agent.Options{
 		Name:           "export/dockerfile",
-		Client:         llmlog.Wrap(newLLMClient(p.cfg, p.resolved), st.LLMLog, "export/dockerfile"),
+		Client:         llmlog.Wrap(newLLMClientTimeout(p.cfg, p.resolved, 5*time.Minute), st.LLMLog, "export/dockerfile"),
 		Prompts:        p.prompts,
 		Registry:       nil,
 		MaxSteps:       1,
 		MaxContextChar: p.cfg.ContextCharsFor(p.resolved.Provider),
 		KeepRecent:     p.cfg.Agent.KeepRecentMsgs,
-		MaxRetries:     p.cfg.Agent.RetriesValue(),
+		MaxRetries:     1,
 		ToolTimeout:    time.Minute,
 		ToolMaxChars:   p.cfg.Agent.ToolOutputMaxChar,
 		ParallelTools:  false,
 		Temperature:    floatPtr(0.1),
-		MaxWallClock:   5 * time.Minute,
-		Logger:         st.Log,
+		// 翻译一轮可能就要两三分钟（0279 实测 2m32s），修复轮还要重写一遍；
+		// 墙钟必须大于单次请求超时，否则修复轮会被自己的预算截断。
+		MaxWallClock: 6 * time.Minute,
+		Logger:       st.Log,
 	})
 	if err != nil {
 		return "", fmt.Errorf("创建翻译会话失败: %w", err)
@@ -93,13 +95,18 @@ func (p *dockerfileTranslator) translate(ctx context.Context, st *RunState,
 	if repair != nil {
 		var b strings.Builder
 		b.WriteString(user)
-		if repair.Phase == "runtime" {
+		switch repair.Phase {
+		case "runtime":
 			fmt.Fprintf(&b, "\n## 导出镜像能构建，但在里面跑验收失败了（第 %d 轮），请修正\n\n", repair.Attempt)
 			b.WriteString("验收实测输出：\n```\n")
 			b.WriteString(clipText(repair.Observed, 6000))
 			b.WriteString("\n```\n\n")
 			b.WriteString("这通常意味着 Dockerfile 漏掉了某个关键状态变更，或者 CMD/启动方式不对。\n")
-		} else {
+		case "validate":
+			fmt.Fprintf(&b, "\n## 上一轮输出没有通过结构校验（第 %d 轮），请修正\n\n", repair.Attempt)
+			b.WriteString(clipText(repair.Failure, 4000))
+			b.WriteString("\n\n")
+		default:
 			fmt.Fprintf(&b, "\n## 上一轮构建失败了（第 %d 轮），请修正\n\n", repair.Attempt)
 			b.WriteString("构建日志摘要：\n```\n")
 			b.WriteString(clipText(repair.Failure, 4000))
@@ -124,6 +131,16 @@ func (p *dockerfileTranslator) translate(ctx context.Context, st *RunState,
 		return "", fmt.Errorf("模型输出里没有 Dockerfile 代码块")
 	}
 	if err := validateDockerfile(text, spec); err != nil {
+		// 结构校验失败不该直接判任务失败：把具体问题回给模型重写一次。
+		// 只回修一次，避免模型在同一条规则上无限循环。
+		if repair == nil || repair.Phase != "validate" {
+			return p.translate(ctx, st, spec, &repairContext{
+				Attempt:  1,
+				Phase:    "validate",
+				Failure:  "结构校验失败：" + err.Error(),
+				Previous: text,
+			})
+		}
 		return "", fmt.Errorf("模型输出的 Dockerfile 不合规: %w", err)
 	}
 	return text, nil
@@ -143,7 +160,8 @@ func extractDockerfile(s string) string {
 
 // validateDockerfile 是唯一的硬校验：只查结构，不评判翻译质量。
 func validateDockerfile(text string, spec *exportSpec) error {
-	from := firstFromImage(text)
+	instrs := logicalDockerfileLines(text)
+	from := firstFromImage(instrs)
 	if from == "" {
 		return fmt.Errorf("缺少 FROM")
 	}
@@ -152,68 +170,75 @@ func validateDockerfile(text string, spec *exportSpec) error {
 			return fmt.Errorf("第一条 FROM 必须是基础镜像 %q，实际 %q", spec.Base, from)
 		}
 	}
-	if reForbiddenCopy.MatchString(text) {
-		return fmt.Errorf("出现了 COPY 依赖/产物目录（必须由 RUN 安装）")
-	}
 
 	allowed := map[string]bool{}
 	for _, m := range spec.Materials {
 		allowed[m.CtxPath] = true
 	}
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		fields := strings.Fields(trimmed)
-		if len(fields) < 3 {
+	for _, ins := range instrs {
+		fields := strings.Fields(ins)
+		if len(fields) < 2 {
 			continue
 		}
 		op := strings.ToUpper(fields[0])
-		if op != "COPY" && op != "ADD" {
-			continue
-		}
-		src := strings.TrimPrefix(fields[1], "./")
-		if !strings.HasPrefix(src, "materials") && !strings.HasPrefix(src, "assets") {
-			return fmt.Errorf("COPY 源 %q 不在构建上下文允许的物料里", fields[1])
-		}
-		if len(allowed) == 0 {
-			return fmt.Errorf("本容器没有声明任何可 COPY 的物料，不能 COPY %q", fields[1])
-		}
-		if !allowed[fields[1]] {
-			return fmt.Errorf("COPY 源 %q 不是本容器声明过的物料", fields[1])
-		}
-		// 外部提供的物料（例如判分只读挂载的官方 PoC）不允许 COPY 进镜像。
-		for _, m := range spec.Materials {
-			if !m.External {
-				continue
+		switch op {
+		case "COPY", "ADD":
+			if len(fields) < 3 {
+				return fmt.Errorf("%s 指令参数不完整: %q", op, ins)
 			}
-			if strings.Contains(trimmed, m.Name) || (m.To != "" && strings.Contains(trimmed, m.To)) {
-				return fmt.Errorf("物料 %q 由外部提供，不允许 COPY 进镜像", m.Name)
+			if reForbiddenCopy.MatchString(ins) {
+				return fmt.Errorf("出现了 COPY 依赖/产物目录（必须由 RUN 安装）")
 			}
-		}
-	}
-
-	// 冻结路径校验：只拒绝「写入冻结路径」的指令。
-	if spec != nil && len(spec.FrozenPaths) > 0 {
-		for _, line := range strings.Split(text, "\n") {
-			t := strings.TrimSpace(line)
-			if t == "" || strings.HasPrefix(t, "#") {
-				continue
+			src := strings.TrimPrefix(fields[1], "./")
+			if len(allowed) == 0 {
+				return fmt.Errorf("本容器没有声明任何可 COPY 的物料，不能 COPY %q", fields[1])
 			}
-			if writesFrozen(t, spec.FrozenPaths) {
-				return fmt.Errorf("Dockerfile 试图改动冻结路径：%q", t)
+			if !underDeclared(src, allowed) {
+				return fmt.Errorf("COPY 源 %q 不是本容器声明过的物料（或其子路径）", fields[1])
+			}
+			// 外部提供的物料（例如判分只读挂载的官方 PoC）不允许 COPY 进镜像。
+			for _, m := range spec.Materials {
+				if !m.External {
+					continue
+				}
+				if strings.Contains(ins, m.Name) || (m.To != "" && strings.Contains(ins, m.To)) {
+					return fmt.Errorf("物料 %q 由外部提供，不允许 COPY 进镜像", m.Name)
+				}
+			}
+			dest := fields[len(fields)-1]
+			if len(spec.FrozenPaths) > 0 && underAny(spec.FrozenPaths, dest) {
+				return fmt.Errorf("COPY 目标落在冻结路径：%q", ins)
+			}
+		case "RUN":
+			body := strings.TrimSpace(ins[len("RUN"):])
+			if len(spec.FrozenPaths) > 0 && scriptWritesFrozen(body, spec.FrozenPaths, 0) {
+				return fmt.Errorf("Dockerfile 试图改动冻结路径：%q", ins)
 			}
 		}
 	}
 
 	// 启动方式：
+	//   - 计划声明了 entry.cmd 时，Dockerfile 必须显式实现它。否则容器会继承
+	//     基础镜像自带的 CMD（例如 php-apache 的 apache2-foreground），服务会抢先
+	//     占用端口，官方 PoC 再自己起服务就失败——0279 的真实失败就是这样。
 	//   - project_run：必须有 CMD/ENTRYPOINT，否则 `docker compose up` 后容器立刻退出；
 	//   - cve_repro：判分器用 `--entrypoint sh` 跑官方 PoC，不依赖我们设置的 CMD；
 	//     允许继承基础镜像的入口（很多 CVE 镜像自带 `/entrypoint.sh` 常驻）。
+	entryCmd := ""
+	if spec != nil {
+		entryCmd = strings.TrimSpace(spec.EntryCmd)
+	}
+	hasStart := hasInstruction(instrs, "CMD") || hasInstruction(instrs, "ENTRYPOINT")
+	if entryCmd != "" && !hasStart && !inheritsInfraCmd(spec) {
+		return fmt.Errorf("缺少 CMD/ENTRYPOINT：计划声明的容器启动命令是 %q，"+
+			"Dockerfile 必须显式实现它；否则会继承基础镜像自带的 CMD（如 apache2-foreground），"+
+			"在验收时抢占端口或改变启动行为", entryCmd)
+	}
 	needsCmd := false
 	if spec.TaskKind != "cve_repro" {
 		needsCmd = len(spec.Runtime) > 0 || spec.MaterialOnly || spec.OnlyObservations ||
-			strings.TrimSpace(spec.EntryCmd) != ""
+			entryCmd != ""
 	}
-	hasStart := hasInstruction(text, "CMD") || hasInstruction(text, "ENTRYPOINT")
 	if needsCmd && !hasStart && !inheritsInfraCmd(spec) {
 		return fmt.Errorf("缺少 CMD/ENTRYPOINT：镜像必须有能让容器**常驻**的启动命令" +
 			"（数据库/缓存这类自带入口的镜像可以继承，其它镜像必须显式写）")
@@ -221,17 +246,26 @@ func validateDockerfile(text string, spec *exportSpec) error {
 	return nil
 }
 
-// hasInstruction 判断 Dockerfile 里是否真的有一行 CMD/ENTRYPOINT 指令。
+// underDeclared 判断 COPY 源是否等于某个物料，或位于某个物料目录之下。
 //
-// 不能用 strings.Contains：注释里的 "CMD/ENTRYPOINT inherited from base" 会让
-// 朴素匹配误以为写了启动命令（实测踩过，导出的镜像其实没有 CMD）。
-func hasInstruction(text, op string) bool {
-	op = strings.ToUpper(op)
-	for _, line := range strings.Split(text, "\n") {
-		t := strings.ToUpper(strings.TrimSpace(line))
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
+// 279 的真实失败：物料是 `assets/src`，模型写 `COPY assets/src/project_library.sql`，
+// 旧的精确匹配把它判成「不是声明过的物料」，导致导出反复失败。子路径应当允许。
+func underDeclared(src string, allowed map[string]bool) bool {
+	src = strings.TrimPrefix(strings.TrimSpace(src), "./")
+	for a := range allowed {
+		a = strings.TrimPrefix(strings.TrimSpace(a), "./")
+		if src == a || strings.HasPrefix(src, a+"/") {
+			return true
 		}
+	}
+	return false
+}
+
+// hasInstruction 判断逻辑指令里是否真的有 CMD/ENTRYPOINT。
+func hasInstruction(instrs []string, op string) bool {
+	op = strings.ToUpper(op)
+	for _, ins := range instrs {
+		t := strings.ToUpper(strings.TrimSpace(ins))
 		if strings.HasPrefix(t, op+" ") || strings.HasPrefix(t, op+"[") {
 			return true
 		}
@@ -240,9 +274,9 @@ func hasInstruction(text, op string) bool {
 }
 
 // firstFromImage 返回第一条 FROM 的镜像名（去掉 AS 别名）。
-func firstFromImage(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		t := strings.TrimSpace(line)
+func firstFromImage(instrs []string) string {
+	for _, ins := range instrs {
+		t := strings.TrimSpace(ins)
 		up := strings.ToUpper(t)
 		if !strings.HasPrefix(up, "FROM ") {
 			continue
@@ -256,6 +290,53 @@ func firstFromImage(text string) string {
 	}
 	return ""
 }
+
+// logicalDockerfileLines 把 Dockerfile 合并成「逻辑指令」：
+//   - 反斜杠续行合并成一条；
+//   - 注释与空行跳过；
+//   - RUN heredoc（<<'EOF'）的内容整体跳过，避免把脚本里的 COPY/CREATE 等
+//     误当成 Dockerfile 指令（271 的 `COPY 源 "PRIMARY"` 就是这种误判）。
+func logicalDockerfileLines(text string) []string {
+	var out []string
+	var buf strings.Builder
+	heredoc := ""
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if heredoc != "" {
+			if line == heredoc {
+				heredoc = ""
+			}
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if buf.Len() > 0 {
+			buf.WriteString(" ")
+		}
+		buf.WriteString(line)
+		if strings.HasSuffix(line, "\\") {
+			s := strings.TrimSpace(buf.String())
+			s = strings.TrimSuffix(s, "\\")
+			buf.Reset()
+			buf.WriteString(strings.TrimSpace(s))
+			continue
+		}
+		ins := strings.TrimSpace(buf.String())
+		buf.Reset()
+		out = append(out, ins)
+		if m := reHeredoc.FindStringSubmatch(ins); len(m) > 1 {
+			heredoc = m[1]
+		}
+	}
+	if buf.Len() > 0 {
+		out = append(out, strings.TrimSpace(buf.String()))
+	}
+	return out
+}
+
+// reHeredoc 匹配 RUN 里的 heredoc 起始标记，例如 <<'EOF' / <<EOF。
+var reHeredoc = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?`)
 
 // normalizeImage 用于比较镜像名（大小写与 docker.io 前缀不敏感）。
 func normalizeImage(s string) string {

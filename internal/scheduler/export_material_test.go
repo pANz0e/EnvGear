@@ -129,6 +129,18 @@ func TestValidateDockerfileRequiresKeepAliveCmd(t *testing.T) {
 	if err := validateDockerfile("FROM postgres:16\n", infraRuntime); err == nil {
 		t.Error("有运行命令时必须显式写 CMD")
 	}
+
+	// cve_repro 也不能忽略计划声明的 entry.cmd：0279 的导出漏了 CMD，
+	// 镜像继承 php-apache 的 apache2-foreground，验收时端口被抢占。
+	cve := &exportSpec{Container: "app", Base: "saiti1/task-0279:base", TaskKind: "cve_repro",
+		EntryCmd: "sleep infinity"}
+	if err := validateDockerfile("FROM saiti1/task-0279:base\nRUN true\n", cve); err == nil {
+		t.Error("计划声明了 entry.cmd 时必须显式写 CMD/ENTRYPOINT")
+	}
+	withEntryCmd := "FROM saiti1/task-0279:base\nRUN true\nCMD [\"sleep\",\"infinity\"]\n"
+	if err := validateDockerfile(withEntryCmd, cve); err != nil {
+		t.Errorf("带 entry CMD 的 cve 镜像应当通过: %v", err)
+	}
 }
 
 // 导出 compose 的 depends_on 条件要按 Dockerfile 实际是否带 HEALTHCHECK 决定，

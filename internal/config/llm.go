@@ -41,12 +41,17 @@ type SchedulerConfig struct {
 }
 
 // SchedulerMode 返回调度模式（默认 llm）。
+// SchedulerMode 返回调度模式。
+//
+// 默认 pipeline：DAG 由代码按拓扑序推进，planner/worker/verifier/exporter 仍然是
+// 独立 agent，但不再由一个额外的 LLM 调度器决定每一步。llm 模式保留给需要
+// "人在环上"调试的场景，通过 --scheduler llm 或配置显式开启。
 func (s SchedulerConfig) SchedulerMode() string {
 	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
-	case "pipeline", "fixed":
-		return "pipeline"
-	default:
+	case "llm":
 		return "llm"
+	default:
+		return "pipeline"
 	}
 }
 
@@ -532,7 +537,7 @@ func (f *File) applyDefaults() {
 		f.Paths.OutputDir = "runs"
 	}
 	if f.Scheduler.Mode == "" {
-		f.Scheduler.Mode = "llm"
+		f.Scheduler.Mode = "pipeline"
 	}
 	if f.Scheduler.MaxWallClockSec <= 0 {
 		f.Scheduler.MaxWallClockSec = 7200
@@ -610,7 +615,7 @@ func (f *File) applyDefaults() {
 		f.Tools.Runtime.MaxParallelWorkers = 4
 	}
 	if f.Tools.Runtime.StageMaxRounds <= 0 {
-		f.Tools.Runtime.StageMaxRounds = 3
+		f.Tools.Runtime.StageMaxRounds = 2
 	}
 	if f.Tools.FS.GrepMaxHits <= 0 {
 		f.Tools.FS.GrepMaxHits = 80

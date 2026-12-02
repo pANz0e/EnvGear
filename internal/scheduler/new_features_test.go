@@ -195,3 +195,26 @@ func TestWriteAnswerPackageLayout(t *testing.T) {
 		t.Error("zip 根目录下缺少 task-0103/environment/Dockerfile")
 	}
 }
+
+// COPY 子路径（物料目录下的文件）应当被允许；279 的导出失败就是卡在精确匹配。
+func TestValidateDockerfileAllowsCOPYSubpath(t *testing.T) {
+	spec := &exportSpec{
+		Container: "app",
+		Base:      "saiti1/task-0279:base",
+		TaskKind:  "cve_repro",
+		Materials: []exportMaterial{{Name: "src", To: "/src", CtxPath: "assets/src", Referenced: true}},
+	}
+	text := "FROM saiti1/task-0279:base\nCOPY assets/src/project_library.sql /tmp/seed.sql\nCMD [\"sleep\",\"infinity\"]\n"
+	if err := validateDockerfile(text, spec); err != nil {
+		t.Fatalf("物料子路径应当允许: %v", err)
+	}
+}
+
+// RUN heredoc 里的 COPY 不是 Dockerfile 指令，不能触发 COPY 校验。
+func TestValidateDockerfileIgnoresRUNHeredoc(t *testing.T) {
+	spec := &exportSpec{Container: "app", Base: "saiti1/task-0279:base", TaskKind: "cve_repro"}
+	text := "FROM saiti1/task-0279:base\nRUN <<'EOF'\nCOPY PRIMARY something\nEOF\nCMD [\"sleep\",\"infinity\"]\n"
+	if err := validateDockerfile(text, spec); err != nil {
+		t.Fatalf("heredoc 内容不应被当成指令: %v", err)
+	}
+}

@@ -71,7 +71,7 @@ func usage() {
   envgear run    --task "任务描述" [选项]      ← 主入口：一条命令从规划跑到交付
   envgear run    --task-file task.txt [选项]
   envgear resume --run runs/<id> [选项]        ← 从中断处继续
-  envgear reexport --run runs/<id> [--phases ...]  ← 仅重跑导出相关阶段
+  envgear reexport --run runs/<id> [--phases ...] [--cleanup]  ← 仅重跑导出相关阶段
   envgear doctor [选项]
 
 run（= plan，同义名）选项:
@@ -87,11 +87,12 @@ run（= plan，同义名）选项:
   --api-key string       临时覆盖密钥（避免密钥落盘）
   --skip-checks          跳过环境自检
   --require-runtime      容器运行时缺失时视为硬失败
-  --scheduler string     llm（默认）| pipeline，覆盖配置里的 scheduler.mode
+  --scheduler string     pipeline（默认）| llm，覆盖配置里的 scheduler.mode
   --log-level string     debug | info | warn | error（默认 info）
 
-流水线默认由 LLM 调度器编排：planner → prepare → execute → verify → export → verify-export，
-每一步由调度器根据结果决定是否继续、重试或重规划；--scheduler pipeline 使用固定顺序。
+流水线默认按固定顺序执行：planner → prepare → execute → verify → export → verify-export，
+任一阶段失败才回到规划器重规划。--scheduler llm 或配置 scheduler.mode: llm 时，
+由 LLM 调度器根据结果决定下一步；它不会重复已完成且已验证的阶段。
 中途 Ctrl+C / kill 时现场会保留在 runs/<id>/（plan.json、recipe.jsonl、
 state.json、scheduler/、workers/、evidence/），用 envgear resume --run runs/<id> 继续。
 
@@ -135,7 +136,7 @@ func addCommonFlags(fs *flag.FlagSet, c *commonFlags) {
 	fs.BoolVar(&c.skipChecks, "skip-checks", false, "跳过环境自检")
 	fs.BoolVar(&c.requireRuntime, "require-runtime", false, "容器运行时缺失视为硬失败")
 	fs.StringVar(&c.logLevel, "log-level", "info", "日志级别")
-	fs.StringVar(&c.schedulerMode, "scheduler", "", "调度方式：llm（默认）| pipeline")
+	fs.StringVar(&c.schedulerMode, "scheduler", "", "调度方式：pipeline（默认）| llm")
 }
 
 func runPlan(args []string) error {
@@ -269,6 +270,7 @@ func runReexport(args []string) error {
 	addCommonFlags(fs, &c)
 	runDir := fs.String("run", "", "已完成任务的产出目录（含 plan.json 与 recipe.jsonl）")
 	phases := fs.String("phases", "export,verify-export", "要重跑的阶段（逗号分隔）")
+	cleanup := fs.Bool("cleanup", false, "结束后回收容器、镜像与网络")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -299,6 +301,7 @@ func runReexport(args []string) error {
 	sch := scheduler.New(scheduler.Options{
 		Config: cfg, Resolved: resolved, SchedulerResolved: schedResolved,
 		Prompts: pro, Logger: logger, OutDir: *runDir, SchedulerMode: c.schedulerMode,
+		Cleanup: *cleanup,
 	})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

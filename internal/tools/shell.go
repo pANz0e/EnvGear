@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	eg "envgear/internal/exec"
 )
 
 // ShellOptions 是 shell 兜底工具的配置。
@@ -108,32 +110,36 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	defer cancel()
 
 	name, args := shellInvocationWith(cmdText, t.opts.PreferBash)
-	cmd := exec.CommandContext(cctx, name, args...)
+	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
 	cmd.Env = sanitizedEnv()
 
-	var buf bytes.Buffer
-	writer := &capWriter{w: &buf, limit: t.opts.MaxOutputBytes}
-	cmd.Stdout = writer
-	cmd.Stderr = writer
-
 	start := time.Now()
-	runErr := cmd.Run()
+	res, runErr := eg.RunCaptured(cctx, cmd, eg.Spec{
+		Timeout:      time.Duration(timeout) * time.Second,
+		SummaryBytes: t.opts.MaxOutputBytes,
+	})
 	elapsed := time.Since(start).Round(time.Millisecond)
 
-	if cctx.Err() == context.DeadlineExceeded {
+	if cctx.Err() == context.DeadlineExceeded || res.TimedOut {
 		return "", fmt.Errorf("命令执行超过 %d 秒被中止。若这是长时间的构建/下载，"+
-			"请改用 background_run 把它放到后台", timeout)
+			"请改用 background_run 把它放到后台；若是 `docker run` 起的服务一直不退，"+
+			"容器可能仍在运行，请先用 `docker ps` 找到并 `docker rm -f` 清理，"+
+			"再改成 `docker run -d` + `docker exec` + `docker rm -f`", timeout)
 	}
 
-	exit := 0
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if !asExitError(runErr, &exitErr) {
 			return "", fmt.Errorf("命令无法执行（shell 不存在或参数非法）: %w", runErr)
 		}
-		exit = exitErr.ExitCode()
 	}
+
+	exit := res.ExitCode
+	var buf bytes.Buffer
+	writer := &capWriter{w: &buf, limit: t.opts.MaxOutputBytes}
+	_, _ = writer.Write([]byte(res.Stdout))
+	_, _ = writer.Write([]byte(res.Stderr))
 
 	head := fmt.Sprintf("[shell] shell=%s exit=%d duration=%s", name, exit, elapsed)
 	if writer.truncated {
@@ -203,7 +209,15 @@ var deniedPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)>\s*/dev/(sd|nvme|disk)`),
 }
 
+// reDBShutdown 允许「在容器里关闭数据库」这类诊断命令。
+// 例如 docker run ... mysqladmin shutdown；它关闭的是容器内的临时 mysqld，
+// 不是宿主机。deniedPatterns 里的 shutdown 仍会拦住真正的宿主机关机。
+var reDBShutdown = regexp.MustCompile(`(?i)\b(mysqladmin|mariadb-admin)\b[^\n]*\bshutdown\b`)
+
 func findDeniedPattern(command string) string {
+	if reDBShutdown.MatchString(command) {
+		return ""
+	}
 	for _, re := range deniedPatterns {
 		if loc := re.FindString(command); loc != "" {
 			return loc

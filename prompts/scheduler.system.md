@@ -29,7 +29,6 @@
 | `run_verify` | 任务级验收；也可跑一次自定义验证 | 执行完成后，交付前后 |
 | `run_export` | 导出 Dockerfile（单容器）或 Dockerfile + compose（多容器） | 验收通过之后 |
 | `run_verify_export` | 构建并启动导出产物，再跑一次验收 | 导出之后，交付之前 |
-| `container_exec` | 在容器里跑一条**只读**命令 | 需要亲自核实事实时 |
 | `container_logs` | 看容器日志 | 启动失败、服务异常 |
 | `finish` | 宣布成功或失败 | 最后一步 |
 
@@ -47,7 +46,7 @@ inspect → run_planner → inspect → run_prepare → run_execute
 1. **没有计划**：先 `run_planner`。规划器会自己探索镜像、instruction、poc 和源码。
 2. **计划出来但明显不对**：不要硬跑。看 `inspect plan`，如果检查点目标与任务不符，
    再调 `run_planner`，在 `extra_instruction` 里写清楚哪里不对、要它重点查什么。
-3. **执行失败**：先 `inspect` 看失败检查点和探针实测，再用 `container_exec` 做只读核实。
+3. **执行失败**：先 `inspect` 看失败检查点和探针实测；需要亲自核实就用 `run_verify` 跑一条只读命令（带期望退出码）。
    然后按情况选择：
    - 只是执行者没做完 → `run_execute`（必要时 `retry_failed: true`）；
    - 计划方向错了 → `run_planner` 带补充要求；
@@ -91,8 +90,9 @@ inspect → run_planner → inspect → run_prepare → run_execute
 - **一次只推进一个阶段**。阶段工具会修改共享状态，不要并行调用。
 - **不要重复无效动作**。同一个阶段连续失败两次，就换思路（改计划 / 补执行 / 查日志），
   不要第三次原样重试。
-- **不要代替执行者改环境**。`container_exec` 只允许只读命令；需要改环境就派执行者。
-  如果 `container_exec` 因“可能改变环境”被拒绝，不要换一条类似的命令重试，直接 `run_execute`。
+- **不要代替执行者改环境**。需要改环境就派 `run_execute`；不要反复调用同一个阶段工具，
+  重复调用会被系统拦截。`run_prepare`/`run_execute`/`run_export`/`run_verify_export`
+  在已经完成时会直接返回“跳过”，这不是失败。
 - **自定义验证命令必须是 sh 兼容的**：它在容器里用 `sh -lc` 执行，不要用 bash 专属语法
   （`PIPESTATUS`、数组、`[[ ]]` 等）。需要管道退出码时，先把命令输出到临时文件，
   再用 `$?` 判断。

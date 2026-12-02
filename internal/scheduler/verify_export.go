@@ -17,7 +17,7 @@ import (
 )
 
 // maxExportRepairs 是「构建复现失败 → 剔除那条命令 → 重建」的最大轮次。
-const maxExportRepairs = 3
+const maxExportRepairs = 2
 
 // VerifyExportPhase 验证导出的 Dockerfile / compose 真的能起来。
 //
@@ -118,8 +118,21 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 		res.Started = true
 		if !p.waitExportedRunning(ctx, st, res) {
 			res.Failure = "导出产物启动后容器未保持运行（很可能是 CMD 不对）"
-			_ = writeExportReadme(res.Dir, st, res)
-			return fmt.Errorf("导出验证失败：%s", res.Failure)
+			logs := p.exportLogs(ctx, st, res)
+			if logs != "" {
+				res.Failure += "；docker logs 末尾：\n" + oneLine(logs, 1200)
+			}
+			if attempt >= maxExportRepairs {
+				break
+			}
+			st.Log.Warn("导出产物启动失败，请模型修正后重试", "attempt", attempt,
+				"reason", oneLine(res.Failure, 200))
+			if fixed := p.repairAllDockerfiles(ctx, st, res, &repairContext{
+				Attempt: attempt, Phase: "runtime", Observed: res.Failure,
+			}); fixed == 0 {
+				break
+			}
+			continue
 		}
 
 		// 在**导出环境**里跑一遍任务级验收：这才是「翻译正确」的证明。
@@ -145,10 +158,61 @@ func (p *VerifyExportPhase) Run(ctx context.Context, st *RunState) error {
 		if len(checks) > 0 {
 			res.Failure += "：" + checks[0].Reason
 		}
-		_ = writeExportReadme(res.Dir, st, res)
-		return fmt.Errorf("导出验证失败：%s", res.Failure)
+		logs := p.exportLogs(ctx, st, res)
+		if logs != "" {
+			res.Failure += "；docker logs 末尾：\n" + oneLine(logs, 1200)
+		}
+		if attempt >= maxExportRepairs {
+			break
+		}
+		st.Log.Warn("导出环境里的验收未通过，请模型修正后重试", "attempt", attempt,
+			"reason", oneLine(res.Failure, 200))
+		if fixed := p.repairAllDockerfiles(ctx, st, res, &repairContext{
+			Attempt: attempt, Phase: "runtime", Observed: probeSummary(checks) + "\n" + logs,
+		}); fixed == 0 {
+			break
+		}
 	}
-	return fmt.Errorf("导出验证失败：修复轮次用尽")
+	_ = writeExportReadme(res.Dir, st, res)
+	return fmt.Errorf("导出验证失败：%s", res.Failure)
+}
+
+// repairAllDockerfiles 对多容器导出的每个 Dockerfile 调用翻译模型重写。
+func (p *VerifyExportPhase) repairAllDockerfiles(ctx context.Context, st *RunState,
+	res *ExportResult, repair *repairContext) int {
+	fixed := 0
+	for _, spec := range res.Plans {
+		dir := filepath.Join(res.Dir, safeName(spec.Container))
+		prev, _ := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+		repair.Previous = string(prev)
+		text, terr := newTranslator(p.cfg, p.resolved, p.prompts).translate(ctx, st, spec, repair)
+		if terr != nil {
+			st.Log.Warn("模型修正失败，保留原 Dockerfile", "container", spec.Container, "err", terr)
+			continue
+		}
+		if werr := writeText(filepath.Join(dir, "Dockerfile"), text); werr != nil {
+			return fixed
+		}
+		fixed++
+	}
+	return fixed
+}
+
+// exportLogs 收集导出容器日志，供修复轮定位「容器为什么退出」。
+func (p *VerifyExportPhase) exportLogs(ctx context.Context, st *RunState, res *ExportResult) string {
+	if st.Control == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, spec := range res.Plans {
+		name := exportContainerName(st, spec.Container)
+		logs := st.Control.Logs(ctx, name, 40)
+		if strings.TrimSpace(logs) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "[%s]\n%s\n", spec.Container, logs)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // runSingle 验证「单容器、无 compose」的导出产物。
@@ -368,10 +432,16 @@ func (p *VerifyExportPhase) runAcceptanceOnExportSingle(ctx context.Context, st 
 	deadline := time.Now().Add(exportReadyWait)
 	var last []contracts.ProbeResult
 	for {
+		if pr, exited := exportContainerExited(ctx, st, containerName, acc.Cmd); exited {
+			return []contracts.ProbeResult{pr}
+		}
 		var ok bool
 		ok, last = runProbeSetOn(ctx, st, containerName, "export:"+spec.Container,
 			[]contracts.Probe{probe}, dir, probeTimeout(st))
 		if ok {
+			return last
+		}
+		if exportProbeFatal(last) {
 			return last
 		}
 		if time.Now().After(deadline) {
@@ -380,11 +450,54 @@ func (p *VerifyExportPhase) runAcceptanceOnExportSingle(ctx context.Context, st 
 		st.Log.Info("导出环境尚未就绪，稍后重试验收",
 			"cmd", oneLine(acc.Cmd, 120), "reason", oneLine(probeSummary(last), 120))
 		select {
-		case <-time.After(10 * time.Second):
+		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 			return last
 		}
 	}
+}
+
+// exportContainerExited 判断导出容器是否已经退出；退出时把 logs 带进结果，
+// 让导出修复轮能根据真实原因改 Dockerfile，而不是干等 4 分钟。
+func exportContainerExited(ctx context.Context, st *RunState, name, cmd string) (contracts.ProbeResult, bool) {
+	running, err := st.Control.Running(ctx, name)
+	if err != nil {
+		return contracts.ProbeResult{
+			Cmd: cmd, ExecError: true,
+			Reason: "无法检查导出容器状态: " + err.Error(),
+		}, true
+	}
+	if running {
+		return contracts.ProbeResult{}, false
+	}
+	code, _ := st.Control.ExitCode(ctx, name)
+	logs := st.Control.Logs(ctx, name, 40)
+	return contracts.ProbeResult{
+		Cmd:       cmd,
+		ExitCode:  code,
+		ExecError: true,
+		Reason: fmt.Sprintf("导出容器已退出（exit=%d）；docker logs 末尾:\n%s",
+			code, oneLine(logs, 1200)),
+	}, true
+}
+
+// exportProbeFatal 判断一次验收失败是否应立即停止等待。
+//
+// 只有「还没就绪」类失败值得等（例如连接被拒绝、超时）。命令不存在、
+// 容器退出、PoC harness 错误（exit 2）都不是等一会儿就会好的。
+func exportProbeFatal(results []contracts.ProbeResult) bool {
+	for _, r := range results {
+		if r.Passed {
+			continue
+		}
+		if r.ExecError || r.TimedOut {
+			return true
+		}
+		if r.ExitCode == 2 || r.ExitCode == 126 || r.ExitCode == 127 {
+			return true
+		}
+	}
+	return false
 }
 
 // waitExportedRunning 等待导出产物「跑起来」。
@@ -400,17 +513,22 @@ func (p *VerifyExportPhase) waitExportedRunning(ctx context.Context, st *RunStat
 		names = append(names, exportContainerName(st, plan.Container))
 	}
 
-	deadline := time.Now().Add(120 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		allOK := true
 		for _, n := range names {
 			if running, err := st.Control.Running(ctx, n); err == nil && running {
 				continue
 			}
-			// 没在跑：看它是不是「干净地跑完了」。
-			if code, ok := st.Control.ExitCode(ctx, n); ok && code == 0 {
-				st.Log.Info("导出容器已一次性跑完（退出码 0）", "container", n)
-				continue
+			// 没在跑：看它是「干净地跑完」还是「失败退出」。
+			if code, ok := st.Control.ExitCode(ctx, n); ok {
+				if code == 0 {
+					st.Log.Info("导出容器已一次性跑完（退出码 0）", "container", n)
+					continue
+				}
+				// 非零退出不会因为再等一会儿就变好，立即返回让修复轮工作。
+				st.Log.Warn("导出容器已退出", "container", n, "exit", code)
+				return false
 			}
 			allOK = false
 		}
@@ -450,10 +568,16 @@ func (p *VerifyExportPhase) runAcceptanceOnExport(ctx context.Context, st *RunSt
 	deadline := time.Now().Add(exportReadyWait)
 	var last []contracts.ProbeResult
 	for {
+		if pr, exited := exportContainerExited(ctx, st, target, acc.Cmd); exited {
+			return []contracts.ProbeResult{pr}
+		}
 		var ok bool
 		ok, last = runProbeSetOn(ctx, st, target, "export:"+acc.RunIn,
 			[]contracts.Probe{probe}, dir, probeTimeout(st))
 		if ok {
+			return last
+		}
+		if exportProbeFatal(last) {
 			return last
 		}
 		if time.Now().After(deadline) {
@@ -462,7 +586,7 @@ func (p *VerifyExportPhase) runAcceptanceOnExport(ctx context.Context, st *RunSt
 		st.Log.Info("导出环境尚未就绪，稍后重试验收",
 			"cmd", oneLine(acc.Cmd, 120), "reason", oneLine(probeSummary(last), 120))
 		select {
-		case <-time.After(10 * time.Second):
+		case <-time.After(5 * time.Second):
 		case <-ctx.Done():
 			return last
 		}
@@ -470,7 +594,10 @@ func (p *VerifyExportPhase) runAcceptanceOnExport(ctx context.Context, st *RunSt
 }
 
 // exportReadyWait 是「等导出环境就绪」的上限。
-const exportReadyWait = 4 * time.Minute
+//
+// 旧值 4 分钟会把「容器已退出 / PoC harness 错误」也干等满；现在致命失败会
+// 立即返回，只有连接被拒绝这类可恢复情况才会用到这个上限。
+const exportReadyWait = 90 * time.Second
 
 // exportContainerName 是导出产物里容器实际使用的名字。
 //

@@ -303,8 +303,8 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 
 	// ---- 流水线 ----
 	// 两种调度方式共用同一套阶段实现：
-	//   llm      —— 由长会话调度智能体决定何时调用哪个阶段（默认）
-	//   pipeline —— 固定的六阶段顺序（调试、无模型时的降级）
+	//   pipeline —— 固定的六阶段顺序（默认）
+	//   llm      —— 由长会话调度智能体决定何时调用哪个阶段（可选）
 	if s.useLLMScheduler() {
 		return s.runOrchestrated(ctx, state)
 	}
@@ -409,34 +409,87 @@ func (s *Scheduler) runOrchestrated(ctx context.Context, st *RunState) (*RunStat
 // 来源只有两处：命令行 --cleanup，或配置 tools.runtime.cleanup: remove。
 // 这里顺序很重要：先 down 容器，再删快照镜像，否则镜像还被容器占用。
 func (s *Scheduler) cleanupContainer(ctx context.Context, st *RunState, logger *slog.Logger) {
-	if st == nil || st.Topology == nil || st.Control == nil {
+	if st == nil || st.Control == nil {
 		return
 	}
+	project := projectName(st.Task.ID)
+	if st.Topology != nil && st.Topology.Project != "" {
+		project = st.Topology.Project
+	}
+
 	wantCleanup := s.opts.Cleanup
 	if s.opts.Config != nil && s.opts.Config.Tools.Runtime.CleanupEnabled() {
 		wantCleanup = true
 	}
 	if !wantCleanup {
-		logger.Info("保留容器与快照（加 --cleanup 或配置 cleanup: remove 可回收）",
-			"project", st.Topology.Project)
+		logger.Info("保留容器与快照（加 --cleanup 或配置 cleanup: remove 可回收）", "project", project)
 		return
 	}
 
-	logger.Info("回收容器", "project", st.Topology.Project)
-	if err := st.Control.Down(ctx, *st.Topology); err != nil {
-		logger.Warn("回收容器失败", "err", err)
-	}
-	var tags []string
-	if st.Graph != nil {
-		tags = st.Graph.SnapshotPoints()
-	}
-	if len(tags) > 0 {
-		if failed := st.Control.RemoveImages(ctx, tags); len(failed) > 0 {
-			logger.Warn("部分快照镜像删除失败", "images", failed)
-		} else {
-			logger.Info("快照镜像已删除", "count", len(tags))
+	logger.Info("开始回收任务资源", "project", project)
+
+	// 1) 运行期容器：官方模式用 compose 文件，合成模式用运行期 compose。
+	if st.Plan != nil && st.Plan.Guide.Deploy.IsOfficial() && len(st.DeployFiles) > 0 {
+		if err := st.Control.DownFiles(ctx, project, st.DeployFiles); err != nil {
+			logger.Warn("回收官方容器失败", "err", err)
+		}
+	} else if st.Topology != nil {
+		if err := st.Control.Down(ctx, *st.Topology); err != nil {
+			logger.Warn("回收运行期容器失败", "err", err)
 		}
 	}
+	// 兜底：按项目前缀删除所有残留容器（包括导出验证容器、失败后保留的容器）。
+	if failed := st.Control.RemoveContainersByPrefix(ctx, project+"-"); len(failed) > 0 {
+		logger.Warn("部分残留容器删除失败", "containers", failed)
+	}
+	// 规划器可能把临时容器命名为 envgear-<数字ID>-explore-*（省掉 task- 前缀），
+	// 这里把这种写法也纳入回收范围。
+	shortID := strings.TrimPrefix(strings.ToLower(project), "task-")
+	if shortID != strings.ToLower(project) {
+		if failed := st.Control.RemoveContainersByPrefix(ctx, "envgear-"+shortID+"-"); len(failed) > 0 {
+			logger.Warn("部分临时探索容器删除失败", "containers", failed)
+		}
+	}
+
+	// 2) 镜像：快照、导出镜像、临时探索镜像。
+	//
+	// 保护基础镜像与计划声明要用的镜像，避免把 saiti1/task-XXXX:base 删掉。
+	protected := map[string]bool{}
+	if st.Plan != nil {
+		for _, c := range st.Plan.Guide.Containers {
+			protected[c.Image] = true
+		}
+	}
+	normProject := strings.ReplaceAll(strings.ToLower(project), "-", "")
+	failedImages := st.Control.RemoveImagesMatching(ctx, func(name string) bool {
+		if name == "" || protected[name] || strings.HasSuffix(strings.ToLower(name), ":base") {
+			return false
+		}
+		low := strings.ToLower(name)
+		return strings.HasPrefix(low, "envgear-"+strings.ToLower(project)+"-") ||
+			(shortID != strings.ToLower(project) && strings.HasPrefix(low, "envgear-"+shortID+"-")) ||
+			strings.HasPrefix(low, strings.ToLower(project)+"-export-") ||
+			strings.Contains(low, strings.ToLower(project)) ||
+			(normProject != "" && strings.Contains(strings.ReplaceAll(low, "-", ""), normProject))
+	})
+	if len(failedImages) > 0 {
+		logger.Warn("部分镜像删除失败", "images", failedImages)
+	}
+
+	// 3) 网络：运行期网络（<project>_env）与导出验证网络（<project>-export-*）。
+	if failed := st.Control.RemoveNetworksByPrefix(ctx, project+"_"); len(failed) > 0 {
+		logger.Warn("部分运行期网络删除失败", "networks", failed)
+	}
+	if failed := st.Control.RemoveNetworksByPrefix(ctx, project+"-export-"); len(failed) > 0 {
+		logger.Warn("部分导出网络删除失败", "networks", failed)
+	}
+	if shortID != strings.ToLower(project) {
+		if failed := st.Control.RemoveNetworksByPrefix(ctx, "envgear-"+shortID+"-"); len(failed) > 0 {
+			logger.Warn("部分临时探索网络删除失败", "networks", failed)
+		}
+	}
+
+	logger.Info("任务资源回收完成", "project", project)
 }
 
 // attachLLMLog 给已从磁盘恢复的 RunState 补上模型调用记录器。

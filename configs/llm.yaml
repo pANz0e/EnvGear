@@ -9,9 +9,9 @@ schema_version: "llm-config/v2"
 paths:
   output_dir: "runs"
 
-# 调度方式：llm（默认，长会话调度智能体）| pipeline（固定六阶段流水线）
+# 调度方式：pipeline（默认，确定性 DAG）| llm（可选，长会话调度智能体）
 scheduler:
-  mode: llm
+  mode: pipeline            # 默认走确定性 DAG；需要 LLM 调度时改成 llm 或 --scheduler llm
   max_wall_clock_sec: 7200
   require_export_verify: true
 
@@ -128,8 +128,8 @@ tools:
     resource_budget_ratio: 0.4
     # 等待容器就绪的上限。官方数据库镜像首次启动要 initdb + 导入初始化 SQL，
     max_parallel_workers: 4       # 同时执行的容器数上限
-    stage_max_rounds: 3           # 单个 stage 未写 retries 时的默认重试轮次
-    max_replans: 2                # 单个任务内允许的局部重规划次数（0 = 禁止）
+    stage_max_rounds: 2           # 单个 stage 未写 retries 时的默认重试轮次（3 太容易长尾）
+    max_replans: 1                # 单个任务内允许的局部重规划次数（0 = 禁止）
     snapshot_after_stage: true    # 每个 stage 成功后 docker commit 一个回滚点
     snapshot_keep: 1              # 每容器最多保留几个回滚快照（1 = 产生第二个时清理第一个）
     cleanup_snapshots_on_success: true   # 任务成功后删除全部回滚快照

@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestShellRunsCommand(t *testing.T) {
@@ -144,6 +147,30 @@ func TestShellDescriptionMentionsFallback(t *testing.T) {
 	}
 	if !tool.Slow() {
 		t.Error("shell 应标记为慢操作，便于放进后台执行")
+	}
+}
+
+// 前台命令挂住时必须在超时后返回，而不是等它自己退出。
+// 这条覆盖的是「exec.Cmd 隐式管道 + 孙子进程占管道」导致的永久阻塞回归。
+func TestShellTimeoutReturns(t *testing.T) {
+	dir := t.TempDir()
+	env := &Env{RootDir: dir, StagingDir: dir, Limits: DefaultLimits()}
+	tool := NewShellTool(env, ShellOptions{Enabled: true, TimeoutSec: 1, MaxOutputBytes: 4096})
+
+	cmd := `sleep 20`
+	if runtime.GOOS == "windows" {
+		cmd = `Start-Sleep -Seconds 20`
+	}
+	start := time.Now()
+	_, err := tool.Run(context.Background(), json.RawMessage(`{"command":`+strconv.Quote(cmd)+`}`))
+	if err == nil {
+		t.Fatal("超时命令应当返回错误")
+	}
+	if !strings.Contains(err.Error(), "超过") {
+		t.Errorf("错误信息应说明超时: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("超时应在数秒内返回，实际 %s", elapsed)
 	}
 }
 

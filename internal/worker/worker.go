@@ -37,6 +37,10 @@ type Spec struct {
 	Mounts []contracts.Mount
 	// PeerAliases 是同一网络里其他容器的访问方式，供 worker 直接访问。
 	PeerAliases []string
+	// PlanFacts 是 planner 在规划期已经确认的容器级事实：
+	// 任务目标、CVE 前提、冻结路径、物料、关键假设、根因结论。
+	// 它写进每次派发消息，避免 worker 从零重新探索。
+	PlanFacts string
 }
 
 // Worker 是容器内的执行智能体。
@@ -83,6 +87,9 @@ type StageRequest struct {
 	// Facts 是「上一轮试过什么」的机械事实摘要（冷重启时注入）。
 	// 它只包含内核记录的命令、退出码与探针实测，不含模型的叙述。
 	Facts string
+	// PriorWork 是本容器此前成功执行过的命令摘要（跨 stage），
+	// 让 worker 不必把已经装好/配置好的东西再试一遍。
+	PriorWork string
 }
 
 // StageResult 是一次 stage 执行结果。
@@ -220,6 +227,23 @@ func buildStageMessage(spec Spec, req StageRequest) string {
 		}
 		b.WriteString("只读物料不能就地修改：需要解包/编译请复制或解到可写目录（例如 " + spec.WorkRoot + " 下）。\n")
 	}
+
+	if strings.TrimSpace(spec.PlanFacts) != "" {
+		b.WriteString("\n### 规划期已确认的事实（先读这里，不要重复探索）\n")
+		b.WriteString(spec.PlanFacts)
+		b.WriteString("\n这些是 planner 在规划期已经实测/确认的结论。只有你发现它们与当前现场冲突时，才需要重新核实；\n" +
+			"不要把已经确认的事情再做一遍。\n")
+	}
+
+	if strings.TrimSpace(req.PriorWork) != "" {
+		b.WriteString("\n### 本容器此前成功执行过的命令（不要重复试错）\n")
+		b.WriteString(req.PriorWork)
+		b.WriteString("\n这些命令已经成功执行过，状态就在当前容器里。需要确认现状可以用只读命令，但不要重新安装/重新配置。\n")
+	}
+
+	b.WriteString("\n### 自主性说明\n")
+	b.WriteString("检查点（check）是**验收标准**，不是执行脚本；hint 是规划期给的建议，不是必须逐条照做的命令。\n")
+	b.WriteString("你可以选择更直接、更可靠的做法，只要满足 check、遵守 must_not、不修改冻结路径即可。\n")
 
 	if req.Facts != "" {
 		b.WriteString(req.Facts)

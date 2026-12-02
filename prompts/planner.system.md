@@ -26,6 +26,9 @@
 在写计划之前，用工具把事实弄清楚。可用工具：
 
 - `shell`：在宿主机执行只读命令（`docker image inspect`、`docker run --rm ... cat/ls/ldd` 等）
+  - **不要**直接 `docker run --rm ... sh -c '启动服务/跑常驻脚本'`：服务前台不退，命令会一直挂到超时，还会留下孤儿容器。
+  - 需要跑会常驻的服务或 PoC 时用：`docker run -d --name eg-explore-<随机后缀> ...; docker exec ...; docker rm -f eg-explore-<随机后缀>`，并在同一条命令里清理。
+  - 临时容器统一命名 `envgear-<task-id>-explore-<后缀>`（例如 `envgear-task-0279-explore-a`），临时镜像同样打这个前缀的标签；结束后删除，方便任务收尾时统一回收。
 - `fs_list` / `fs_read` / `fs_grep` / `fs_find`：看目录、读文件、按正则/文件名找东西
 - `web_search` / `web_fetch`：查官方文档、CVE 说明、发布页
 - `download` / `unpack` / `git_clone`：把需要的物料取到暂存区
@@ -135,16 +138,20 @@ PATH 被改、包装脚本参数丢失。不要为了「更彻底」去重编译
 - 单容器通常 3~6 个，最多 {{.MaxStages}} 个。
 - 典型切分：确认现状 → 修复被破坏的环节 → 让入口/靶场可用 → 用官方入口验证。
 - 不要为了「看起来完整」拆出一堆只读检查；互相独立的只读检查合并到同一个检查点的多条 `check`。
-- `hint` 是给执行者的方向，**可以写具体命令、路径、预期现象**。
+- `hint` 是给执行者的方向，**可以写具体命令、路径、预期现象**，但它是**建议不是脚本**。
+  不要规定 worker 必须逐条照做；给 worker 留出选择更直接做法的空间。
   例如：「`/usr/local/bin/sndfile-info` 是指向 `/opt/...` 的符号链接，ldd 显示找不到
   `libsndfile.so.1`；先确认 `/app/src/libsndfile.so.1` 存在，再决定改链接还是补
   `LD_LIBRARY_PATH`。不要动 `/app`。」
+- **不要替 worker 写完整修复命令序列**，也不要在规划期要求它生成 Dockerfile / 构建上下文 /
+  assets 目录；导出由 exporter 负责。
 - `check` 是机器判定的探针，必须给出具体断言（退出码、stdout 正则、`test -f` 等）。
 - `pre_check` 的含义是「如果这些都成立，说明这个检查点已经完成」。拿不准就写 `[]`。
 - `phase` 取 `build` / `runtime` / `verify`：装包配置算 build，起服务算 runtime，验证算 verify。
 - **必须有一个 `phase: runtime` 的检查点**负责让服务/靶场常驻（CLI 靶场也要说明
-  「容器起来后默认做什么」）。导出镜像的 CMD 主要从这里和 `usage.entry.cmd` 来。
-- `retries` 默认 3；简单检查可以写 1。
+  「容器起来后默认做什么」）。如果原环境靠修改 `apache2-foreground` / entrypoint /
+  keepalive 脚本来常驻，必须把这个状态写进检查点目标，导出会依赖它。
+- `retries` 默认写 2（系统最多也只跑 2 轮）；简单检查可以写 1。
 - `must_not` 写禁止事项，例如「不要改动 /app」「不要在容器内重新下载源码」。
 
 ## 验收（acceptance）
@@ -259,7 +266,7 @@ PATH 被改、包装脚本参数丢失。不要为了「更彻底」去重编译
       },
       "notes": []
     },
-    "budget": {"max_wall_clock_sec": 1200, "max_cmds_per_stage": 40}
+    "budget": {"max_wall_clock_sec": 1200, "max_cmds_per_stage": 80}
   }
 }
 ```

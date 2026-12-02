@@ -35,6 +35,20 @@ const plannerStageLimit = 8
 // 到点后用 FinalInstruction 强制它输出计划；详细验证留给执行阶段。
 const plannerMaxSteps = 30
 
+// plannerMaxWallClock 是规划器会话的墙钟上限。
+//
+// 规划器是「探索 + 写指南」，不是把环境修完。30 步工具调用在真实任务里可能
+// 拖到 10 分钟，因此这里再加一个 6 分钟硬上限；到点后用无工具修复轮整理计划。
+const plannerMaxWallClock = 6 * time.Minute
+
+func plannerWallClock(configured int) time.Duration {
+	d := time.Duration(configured) * time.Second
+	if d <= 0 || d > plannerMaxWallClock {
+		return plannerMaxWallClock
+	}
+	return d
+}
+
 func plannerMaxStepsFor(configured int) int {
 	if configured <= 0 || configured > plannerMaxSteps {
 		return plannerMaxSteps
@@ -121,7 +135,7 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 		ParallelTools:   s.cfg.Agent.ParallelEnabled(),
 		Temperature:     floatPtr(s.cfg.Agent.TemperatureValue()),
 		NativeWebSearch: s.resolved.NativeWeb,
-		MaxWallClock:    time.Duration(s.cfg.Agent.MaxWallClockS) * time.Second,
+		MaxWallClock:    plannerWallClock(s.cfg.Agent.MaxWallClockS),
 		FinalInstruction: "已达到探索预算。请立即基于已有事实输出完整的计划 JSON；" +
 			"不要再调用工具、不要解释、不要代码块围栏。",
 		Logger: st.Log,

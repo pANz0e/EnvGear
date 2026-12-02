@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"envgear/internal/agent"
+	"envgear/internal/container"
 	"envgear/internal/contracts"
-	"envgear/internal/exec"
 	"envgear/internal/llm"
 	"envgear/internal/llmlog"
 	"envgear/internal/prompts"
@@ -42,6 +42,8 @@ type Orchestrator struct {
 	reason   string
 	// lastCustomVerify 记录最近一次自定义验证是否通过（用于 finish 的兜底判断）。
 	lastCustomVerify *bool
+	// exportAttempts 记录本会话调用 run_export 的次数，防止调度器反复重导出。
+	exportAttempts int
 }
 
 // newOrchestrator 装配调度智能体。
@@ -178,13 +180,6 @@ func (o *Orchestrator) buildRegistry() *tools.Registry {
 		`{"type":"object","properties":{}}`,
 		true, o.toolRunVerifyExport)
 
-	add("container_exec",
-		"在运行期容器里执行一条**只读**命令（ls/cat/grep/ps/test 等）。用于调度器亲自核实事实。",
-		`{"type":"object","properties":{`+
-			`"container":{"type":"string","description":"逻辑容器名"},`+
-			`"cmd":{"type":"string","description":"只读命令"}},"required":["container","cmd"]}`,
-		false, o.toolContainerExec)
-
 	add("container_logs",
 		"查看容器日志末尾（启动失败、服务异常时用）。",
 		`{"type":"object","properties":{`+
@@ -220,6 +215,11 @@ func (o *Orchestrator) toolRunPlanner(ctx context.Context, raw json.RawMessage) 
 		ExtraInstruction string `json:"extra_instruction"`
 	}
 	_ = json.Unmarshal(raw, &a)
+	extra := strings.TrimSpace(a.ExtraInstruction)
+	if o.st.Plan != nil && extra == "" {
+		return fmt.Sprintf("已有计划（%s，第 %d 版），无需重复规划。若需调整，请在 extra_instruction 里写清要修正什么。\n\n%s",
+			o.st.Plan.PlanID, o.st.Plan.Revision, o.phaseSummary("planner")), nil
+	}
 	if o.st.Plan != nil {
 		_ = backupPlan(o.st.OutDir, o.st.Plan.Revision)
 	}
@@ -227,14 +227,31 @@ func (o *Orchestrator) toolRunPlanner(ctx context.Context, raw json.RawMessage) 
 	if !ok {
 		return "", fmt.Errorf("planner 阶段不可用")
 	}
-	ph.extraInstruction = strings.TrimSpace(a.ExtraInstruction)
+	ph.extraInstruction = extra
 	defer func() { ph.extraInstruction = "" }()
 	o.st.Graph = nil // 计划变了，旧图不再可信
 	return o.runPhase(ctx, "planner")
 }
 
 func (o *Orchestrator) toolRunPrepare(ctx context.Context, _ json.RawMessage) (string, error) {
+	if o.topologyReady(ctx) {
+		return "环境已准备且容器在运行，跳过重复 prepare。", nil
+	}
 	return o.runPhase(ctx, "prepare")
+}
+
+// topologyReady 判断当前拓扑是否所有容器都在运行。
+func (o *Orchestrator) topologyReady(ctx context.Context) bool {
+	if o.st.Topology == nil || o.st.Control == nil {
+		return false
+	}
+	for _, svc := range o.st.Topology.Services {
+		name := container.ContainerName(o.st.Topology.Project, svc.Name)
+		if running, err := o.st.Control.Running(ctx, name); err != nil || !running {
+			return false
+		}
+	}
+	return len(o.st.Topology.Services) > 0
 }
 
 func (o *Orchestrator) toolRunExecute(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -242,6 +259,9 @@ func (o *Orchestrator) toolRunExecute(ctx context.Context, raw json.RawMessage) 
 		RetryFailed bool `json:"retry_failed"`
 	}
 	_ = json.Unmarshal(raw, &a)
+	if o.st.Graph != nil && o.st.Graph.AllPassed() && !a.RetryFailed {
+		return "所有检查点已通过，跳过重复 execute。", nil
+	}
 	if ph, ok := o.phase("execute").(*ExecutePhase); ok {
 		ph.retryFailed = a.RetryFailed
 		defer func() { ph.retryFailed = false }()
@@ -297,40 +317,21 @@ func (o *Orchestrator) toolRunVerify(ctx context.Context, raw json.RawMessage) (
 }
 
 func (o *Orchestrator) toolRunExport(ctx context.Context, _ json.RawMessage) (string, error) {
+	if o.st.Export != nil && o.st.Export.Verified {
+		return "导出产物已验证通过，跳过重复 export。", nil
+	}
+	o.exportAttempts++
+	if o.exportAttempts > 2 {
+		return "", fmt.Errorf("导出已连续失败 %d 次，停止重复尝试；请先修正执行环境或计划", o.exportAttempts-1)
+	}
 	return o.runPhase(ctx, "export")
 }
 
 func (o *Orchestrator) toolRunVerifyExport(ctx context.Context, _ json.RawMessage) (string, error) {
+	if o.st.Export != nil && o.st.Export.Verified {
+		return "导出验证已通过，跳过重复 verify-export。", nil
+	}
 	return o.runPhase(ctx, "verify-export")
-}
-
-func (o *Orchestrator) toolContainerExec(ctx context.Context, raw json.RawMessage) (string, error) {
-	var a struct {
-		Container string `json:"container"`
-		Cmd       string `json:"cmd"`
-	}
-	if err := json.Unmarshal(raw, &a); err != nil {
-		return "", fmt.Errorf("参数解析失败: %w", err)
-	}
-	if !o.containerExists(a.Container) {
-		return "", fmt.Errorf("容器 %q 不在计划里", a.Container)
-	}
-	cmd := strings.TrimSpace(a.Cmd)
-	if cmd == "" {
-		return "", fmt.Errorf("cmd 不能为空")
-	}
-	if !isDiagnosticOnly(cmd) {
-		return "", fmt.Errorf("只允许只读命令；这条命令可能改变环境，请交给执行者")
-	}
-	res, err := o.st.Runner.Run(ctx, exec.Spec{
-		Target:  o.st.ResolveTarget(a.Container),
-		Cmd:     cmd,
-		Timeout: 90 * time.Second,
-	})
-	if err != nil {
-		return "", fmt.Errorf("执行失败: %w", err)
-	}
-	return fmt.Sprintf("[exit=%d]\n%s", res.ExitCode, oneLine(res.Summary, 4000)), nil
 }
 
 func (o *Orchestrator) toolContainerLogs(ctx context.Context, raw json.RawMessage) (string, error) {
