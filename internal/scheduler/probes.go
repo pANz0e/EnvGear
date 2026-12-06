@@ -43,7 +43,10 @@ func runProbeSetOn(ctx context.Context, st *RunState, actualContainer, label str
 	allPassed := true
 
 	for i, p := range probes {
-		dir := filepath.Join(outDir, fmt.Sprintf("probe-%02d", i+1))
+		dir := ""
+		if st == nil || st.keepEvidence() {
+			dir = filepath.Join(outDir, fmt.Sprintf("probe-%02d", i+1))
+		}
 		pr := contracts.ProbeResult{Cmd: p.Cmd, Soft: p.Soft}
 
 		if strings.TrimSpace(p.Cmd) == "" {
@@ -76,7 +79,9 @@ func runProbeSetOn(ctx context.Context, st *RunState, actualContainer, label str
 		if !pr.Passed && !pr.Soft {
 			allPassed = false
 		}
-		writeProbeRecord(dir, pr, st)
+		if dir != "" {
+			writeProbeRecord(dir, pr, st)
+		}
 		results = append(results, pr)
 
 		if st != nil && st.Log != nil {

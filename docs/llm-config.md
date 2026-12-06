@@ -31,6 +31,7 @@
 | `providers` | 数组 | **是** | — | 至少一个模型服务商，见 §2 |
 | `roles` | 映射 | 建议 | — | 角色 → 服务商绑定，见 §3 |
 | `agent` | 对象 | 否 | 见 §4 | 智能体基类的默认参数 |
+| `planner` | 对象 | 否 | 见 §3.2 | 规划器的计划层预算 |
 | `scheduler` | 对象 | 否 | 见 §3.1 | 调度方式与墙钟预算 |
 | `competition` | 对象 | 否 | 见 §3.2 | 比赛交付（answer.zip） |
 | `tools` | 对象 | 否 | 见 §5 | 工具层参数 |
@@ -140,20 +141,51 @@ roles:
 
 ```yaml
 scheduler:
-  mode: llm                 # llm（默认）| pipeline
+  mode: pipeline            # pipeline（默认）| supervised | llm
   max_wall_clock_sec: 7200
   require_export_verify: true
+  supervisor_max_steps: 8
+  supervisor_wall_clock_sec: 1800
+  supervisor_max_sessions: 2
 ```
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `mode` | `llm` | `llm` 用长会话调度智能体；`pipeline` 固定六阶段顺序 |
+| `mode` | `pipeline` | `pipeline` 固定六阶段顺序；`supervised` 失败时启动短会话修复者；`llm` 用长会话调度智能体 |
 | `max_wall_clock_sec` | `7200` | 调度会话墙钟上限；阶段工具另按计划预算执行 |
 | `require_export_verify` | `true` | `finish(success)` 前必须有通过的导出验证；关掉会允许只凭运行期验收成功 |
+| `supervisor_max_steps` | `8` | supervised 修复会话的步数上限 |
+| `supervisor_wall_clock_sec` | `1800` | supervised 修复会话墙钟；要覆盖被重跑的 execute |
+| `supervisor_max_sessions` | `2` | 单任务最多触发几次失败修复 |
 
-调度器角色还需要 `roles.scheduler`（provider / model / max_steps）。
+调度器角色还需要 `roles.scheduler`（provider / model / max_steps）；`pipeline` 模式下不会调用它，
+`supervised` / `llm` 模式下需要。
 
-### 3.2 `competition` —— 比赛交付
+### 3.2 `planner` —— 规划器计划层预算
+
+```yaml
+planner:
+  max_stages: 8
+  max_steps: 30
+  max_wall_clock_sec: 360
+  max_validation_experiments: 2
+  max_cmds_per_stage: 80
+```
+
+| 字段 | 默认 | 硬上限 | 说明 |
+|---|---|---|---|
+| `max_stages` | `8` | `8` | 计划里的检查点数量；会写进系统提示词 |
+| `max_steps` | `roles.planner.max_steps` | `30` | 规划器工具调用步数 |
+| `max_wall_clock_sec` | `agent.max_wall_clock_sec` | `360` | 规划器墙钟 |
+| `max_validation_experiments` | `2` | `5` | 规划期允许的验证性实验次数 |
+| `max_cmds_per_stage` | `80` | `200` | 每个检查点的命令预算；执行侧还有 60 条下限 |
+
+规划器的步数与墙钟也可以继续写在 `roles.planner.max_steps` / `agent.max_wall_clock_sec`；
+`planner.*` 显式值优先，但都会被硬上限截断。这些值会以
+`{{.MaxSteps}}` / `{{.MaxWallClockSec}}` / `{{.MaxStages}}` / `{{.MaxCmdsPerStage}}` 等形式
+注入 `planner.system.md`。
+
+### 3.3 `competition` —— 比赛交付
 
 ```yaml
 competition:
@@ -306,16 +338,23 @@ agent:
 
 ---
 
-## 6. `logging` —— 模型调用日志
+## 6. `logging` —— 日志与模型调用记录
 
-| 字段 | 类型 | 默认 | 生效 | 说明 |
-|---|---|---|---|---|
-| `llm_calls.enabled` | bool | **`true`** | ✅ | 总开关。没写 = 开启；只有显式写 `false` 才关闭 |
-| `llm_calls.dir` | string | 空 | ✅ | 空 = 落在 `runs/<任务标识>/llm/` |
-| `llm_calls.full_request` | bool | `false` | ✅ | `true` 时额外保存完整上下文，可直接离线回放；体积会大很多 |
-| `llm_calls.max_line_bytes` | int | `1048576` | ✅ | 单行上限；超限先裁正文到 2000 字节，再退化为只留元信息 |
-| `llm_calls.max_file_mb` | int | `64` | ✅ | 单文件轮转阈值 |
-| `llm_calls.redact` | bool | `true` | ✅ | 把 `sk-…`、`Bearer …` 掩码成 `<REDACTED>`；没写 = 开启 |
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `worker_cmd_logs` | string | `failures` | `full` 全部保留；`failures` 只保留失败/超时命令的完整输出；`off` 不落盘 |
+| `max_cmd_output_bytes` | int | `1048576` | 单条命令 stdout/stderr 上限；超出保留头尾并写截断标记 |
+| `planner_transcript` | bool | `true` | `planner/transcript.json` + `raw.txt` |
+| `worker_transcripts` | bool | `true` | `workers/*/transcript.json` |
+| `evidence` | bool | `true` | 逐条探针的 `stdout.log` / `stderr.log` / `result.json` |
+| `scheduler_context` | bool | `true` | `scheduler/context.jsonl` + `last_context.json`（仅 llm 模式） |
+| `supervisor_artifacts` | bool | `true` | `supervisor/` 下的修复会话产物 |
+| `llm_calls.enabled` | bool | **`true`** | 总开关。没写 = 开启；只有显式写 `false` 才关闭 |
+| `llm_calls.dir` | string | 空 | 空 = 落在 `runs/<任务标识>/llm/` |
+| `llm_calls.full_request` | bool | `false` | `true` 时额外保存完整上下文，可直接离线回放；体积会大很多 |
+| `llm_calls.max_line_bytes` | int | `1048576` | 单行上限；超限先裁正文到 2000 字节，再退化为只留元信息 |
+| `llm_calls.max_file_mb` | int | `64` | 单文件轮转阈值 |
+| `llm_calls.redact` | bool | `true` | 把 `sk-…`、`Bearer …` 掩码成 `<REDACTED>`；没写 = 开启 |
 
 日志格式见 [`llm-call-log.md`](llm-call-log.md)。
 

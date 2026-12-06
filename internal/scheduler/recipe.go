@@ -26,7 +26,10 @@ type RecipeEntry struct {
 	Phase     string `json:"phase"` // build | runtime | verify
 	// Kind 是 worker 自己标注的意图：build（改变环境）或 probe（只观测）。
 	// 老配方没有这个字段，导出时退回启发式判断。
-	Kind       string   `json:"kind,omitempty"`
+	Kind string `json:"kind,omitempty"`
+	// Dockerfile 是 worker 对「这条命令是否进导出 Dockerfile」的提示：
+	// include | exclude | unsure。只是提示，导出翻译仍会看到全部命令。
+	Dockerfile string   `json:"dockerfile,omitempty"`
 	Command    string   `json:"command"`
 	Purpose    string   `json:"purpose,omitempty"`
 	UsesMounts []string `json:"uses_mounts,omitempty"` // 命令里引用了哪些容器内挂载路径
@@ -62,9 +65,10 @@ func (r *Recipe) Add(container string, stage *contracts.Stage, attempt int,
 			continue
 		}
 		var args struct {
-			Command string `json:"command"`
-			Kind    string `json:"kind"`
-			Purpose string `json:"purpose"`
+			Command    string `json:"command"`
+			Kind       string `json:"kind"`
+			Dockerfile string `json:"dockerfile"`
+			Purpose    string `json:"purpose"`
 		}
 		if err := json.Unmarshal([]byte(rec.Args), &args); err != nil {
 			continue
@@ -91,6 +95,7 @@ func (r *Recipe) Add(container string, stage *contracts.Stage, attempt int,
 			Attempt:    attempt,
 			Phase:      stage.Phase,
 			Kind:       commandKind(rec, args.Kind),
+			Dockerfile: commandDockerfileHint(rec, args.Dockerfile),
 			Command:    cmd,
 			Purpose:    strings.TrimSpace(args.Purpose),
 			UsesMounts: matchMounts(cmd, mounts),
@@ -105,6 +110,15 @@ func (r *Recipe) Add(container string, stage *contracts.Stage, attempt int,
 func commandKind(rec agent.ToolRecord, fromArgs string) string {
 	if k := strings.TrimSpace(rec.Meta["kind"]); k != "" {
 		return k
+	}
+	return strings.ToLower(strings.TrimSpace(fromArgs))
+}
+
+// commandDockerfileHint 取 worker 对「是否进 Dockerfile」的标注。
+// 优先级：工具结构化元数据 > 参数 > 空（旧配方，导出时视为 unsure）。
+func commandDockerfileHint(rec agent.ToolRecord, fromArgs string) string {
+	if k := strings.TrimSpace(rec.Meta["dockerfile"]); k != "" {
+		return strings.ToLower(k)
 	}
 	return strings.ToLower(strings.TrimSpace(fromArgs))
 }

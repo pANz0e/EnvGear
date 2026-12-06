@@ -167,6 +167,7 @@ func (e *ExecutePhase) buildWorker(st *RunState, target string) (*worker.Worker,
 	shell := worker.NewShellTool(st.Runner, st.ResolveTarget(target),
 		filepath.Join(logRoot, "cmds"), st.OutDir,
 		time.Duration(rt.ShellTimeoutSec)*time.Second, rt.ShellSummaryBytes)
+	shell.SetLogPolicy(e.cfg.Logging.WorkerCmdLogsValue(), e.cfg.Logging.MaxCmdBytesValue())
 	reg := worker.AssembleRegistry(shell, st.OutDir)
 
 	ag, err := agent.New(agent.Options{
@@ -656,8 +657,10 @@ func (e *ExecutePhase) saveWorkerArtifacts(st *RunState, target, stageID string,
 		st.Log.Warn("创建 worker 产物目录失败", "err", err)
 		return
 	}
-	if raw, err := json.MarshalIndent(res.Run.Messages, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(dir, "transcript.json"), raw, 0o644)
+	if st.keepWorkerTranscripts() {
+		if raw, err := json.MarshalIndent(res.Run.Messages, "", "  "); err == nil {
+			_ = os.WriteFile(filepath.Join(dir, "transcript.json"), raw, 0o644)
+		}
 	}
 	if len(res.Run.ToolRecords) > 0 {
 		if f, err := os.OpenFile(filepath.Join(dir, "tool_calls.jsonl"),

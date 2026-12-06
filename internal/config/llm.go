@@ -20,10 +20,77 @@ type File struct {
 	Providers     []Provider            `yaml:"providers"`
 	Roles         map[string]RoleConfig `yaml:"roles"`
 	Agent         AgentConfig           `yaml:"agent"`
+	Planner       PlannerConfig         `yaml:"planner"`
 	Scheduler     SchedulerConfig       `yaml:"scheduler"`
 	Competition   CompetitionConfig     `yaml:"competition"`
 	Tools         ToolsConfig           `yaml:"tools"`
 	Logging       LoggingConfig         `yaml:"logging"`
+}
+
+// PlannerConfig 是规划器的计划层预算。
+//
+// 步数/墙钟来自 roles.planner.max_steps 与 agent.max_wall_clock_sec；
+// 这里只放「计划产物本身的规模」：检查点数量、每条阶段命令预算、验证实验次数。
+type PlannerConfig struct {
+	MaxStages                int `yaml:"max_stages"`
+	MaxSteps                 int `yaml:"max_steps"`
+	MaxWallClockSec          int `yaml:"max_wall_clock_sec"`
+	MaxValidationExperiments int `yaml:"max_validation_experiments"`
+	MaxCmdsPerStage          int `yaml:"max_cmds_per_stage"`
+}
+
+// MaxStepsValue 返回规划器步数上限：未填时用 fallback，硬上限 30。
+func (p PlannerConfig) MaxStepsValue(fallback int) int {
+	v := p.MaxSteps
+	if v <= 0 {
+		v = fallback
+	}
+	if v <= 0 || v > 30 {
+		return 30
+	}
+	return v
+}
+
+// MaxWallClockValue 返回规划器墙钟上限：未填时用 fallback，硬上限 6 分钟。
+func (p PlannerConfig) MaxWallClockValue(fallbackSec int) time.Duration {
+	sec := p.MaxWallClockSec
+	if sec <= 0 {
+		sec = fallbackSec
+	}
+	if sec <= 0 || sec > 360 {
+		sec = 360
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// MaxStagesValue 返回检查点上限（默认 8；硬上限 8，避免计划膨胀）。
+func (p PlannerConfig) MaxStagesValue() int {
+	if p.MaxStages <= 0 || p.MaxStages > 8 {
+		return 8
+	}
+	return p.MaxStages
+}
+
+// MaxValidationExperimentsValue 返回规划期允许的验证性实验次数（默认 2，上限 5）。
+func (p PlannerConfig) MaxValidationExperimentsValue() int {
+	if p.MaxValidationExperiments <= 0 {
+		return 2
+	}
+	if p.MaxValidationExperiments > 5 {
+		return 5
+	}
+	return p.MaxValidationExperiments
+}
+
+// MaxCmdsPerStageValue 返回计划里每个检查点的命令预算（默认 80，上限 200）。
+func (p PlannerConfig) MaxCmdsPerStageValue() int {
+	if p.MaxCmdsPerStage <= 0 {
+		return 80
+	}
+	if p.MaxCmdsPerStage > 200 {
+		return 200
+	}
+	return p.MaxCmdsPerStage
 }
 
 // SchedulerConfig 控制「谁来调度」。
@@ -32,24 +99,34 @@ type File struct {
 // 准备、执行、验证、导出，并在最后确认交付物。pipeline 模式保留原来的固定流水线，
 // 用于离线调试与没有模型可用时的降级。
 type SchedulerConfig struct {
-	// Mode: llm（默认）| pipeline
+	// Mode: pipeline（默认）| supervised | llm
 	Mode string `yaml:"mode"`
 	// MaxWallClockSec 是整个调度会话的墙钟预算（秒）。0 表示按计划预算放宽。
 	MaxWallClockSec int `yaml:"max_wall_clock_sec"`
 	// RequireExportVerify 为 true 时，调度器不允许在没有通过导出验证时宣称成功。
 	RequireExportVerify *bool `yaml:"require_export_verify"`
+	// SupervisorMaxSteps 是「阶段失败修复会话」的步数上限（默认 8）。
+	SupervisorMaxSteps int `yaml:"supervisor_max_steps"`
+	// SupervisorWallClockSec 是修复会话的墙钟上限（默认 1800 秒）。
+	// 它要覆盖被重跑的阶段本身（execute 可能十几分钟），不能按普通 agent 的 5 分钟算。
+	SupervisorWallClockSec int `yaml:"supervisor_wall_clock_sec"`
+	// SupervisorMaxSessions 是单个任务最多触发几次失败修复（默认 2）。
+	SupervisorMaxSessions int `yaml:"supervisor_max_sessions"`
 }
 
-// SchedulerMode 返回调度模式（默认 llm）。
-// SchedulerMode 返回调度模式。
+// SchedulerMode 返回调度模式（默认 pipeline）。
 //
-// 默认 pipeline：DAG 由代码按拓扑序推进，planner/worker/verifier/exporter 仍然是
-// 独立 agent，但不再由一个额外的 LLM 调度器决定每一步。llm 模式保留给需要
-// "人在环上"调试的场景，通过 --scheduler llm 或配置显式开启。
+//   - pipeline：DAG 由代码按拓扑序推进，planner/worker/verifier/exporter 仍然是
+//     独立 agent，但没有额外的 LLM 调度会话；
+//   - supervised：同样是代码按顺序推进，但某个阶段失败时把该阶段交给一个短会话
+//     的 LLM 修复者（可用阶段工具重试/重规划），修好后继续流水线；
+//   - llm：完整的 LLM 长会话调度器，保留给需要观察/调试的场景。
 func (s SchedulerConfig) SchedulerMode() string {
 	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
 	case "llm":
 		return "llm"
+	case "supervised", "supervise":
+		return "supervised"
 	default:
 		return "pipeline"
 	}
@@ -61,6 +138,30 @@ func (s SchedulerConfig) RequireExportVerified() bool {
 		return true
 	}
 	return *s.RequireExportVerify
+}
+
+// SupervisorStepsValue 返回修复会话的步数上限（默认 8）。
+func (s SchedulerConfig) SupervisorStepsValue() int {
+	if s.SupervisorMaxSteps <= 0 {
+		return 8
+	}
+	return s.SupervisorMaxSteps
+}
+
+// SupervisorWallClock 返回修复会话的墙钟上限（默认 30 分钟）。
+func (s SchedulerConfig) SupervisorWallClock() time.Duration {
+	if s.SupervisorWallClockSec <= 0 {
+		return 30 * time.Minute
+	}
+	return time.Duration(s.SupervisorWallClockSec) * time.Second
+}
+
+// SupervisorSessionsValue 返回单任务最多触发几次失败修复（默认 2）。
+func (s SchedulerConfig) SupervisorSessionsValue() int {
+	if s.SupervisorMaxSessions <= 0 {
+		return 2
+	}
+	return s.SupervisorMaxSessions
 }
 
 // CompetitionConfig 是「比赛交付」相关配置。
@@ -123,6 +224,84 @@ type PathsConfig struct {
 // LoggingConfig 是日志配置。
 type LoggingConfig struct {
 	LLMCalls LLMCallLogConfig `yaml:"llm_calls"`
+	// WorkerCmdLogs 控制 worker 每条命令的完整 stdout/stderr 落盘策略：
+	//   full     —— 全部保留（旧行为）
+	//   failures —— 只保留失败/超时命令的完整输出（默认，文件数大幅减少）
+	//   off      —— 全都不落盘，只保留工具返回的摘要
+	WorkerCmdLogs string `yaml:"worker_cmd_logs"`
+	// MaxCmdOutputBytes 是单条命令 stdout/stderr 文件的截断上限（默认 1 MiB，显式 0 = 不限制）。
+	// 超出时保留头尾并写入截断标记。
+	MaxCmdOutputBytes *int64 `yaml:"max_cmd_output_bytes"`
+	// PlannerTranscript 为 false 时不写 planner/transcript.json 与 raw.txt。
+	PlannerTranscript *bool `yaml:"planner_transcript"`
+	// WorkerTranscripts 为 false 时不写 workers/*/transcript.json。
+	WorkerTranscripts *bool `yaml:"worker_transcripts"`
+	// Evidence 为 false 时不写逐条探针的 stdout/stderr/result.json。
+	Evidence *bool `yaml:"evidence"`
+	// SchedulerContext 为 false 时不写 scheduler/context.jsonl 与 last_context.json。
+	SchedulerContext *bool `yaml:"scheduler_context"`
+	// SupervisorArtifacts 为 false 时不写 supervisor/ 下的会话产物。
+	SupervisorArtifacts *bool `yaml:"supervisor_artifacts"`
+}
+
+// WorkerCmdLogsValue 返回命令日志策略（默认 failures）。
+func (c LoggingConfig) WorkerCmdLogsValue() string {
+	switch strings.ToLower(strings.TrimSpace(c.WorkerCmdLogs)) {
+	case "full":
+		return "full"
+	case "off", "none":
+		return "off"
+	default:
+		return "failures"
+	}
+}
+
+// MaxCmdBytesValue 返回单条命令日志上限（默认 1 MiB；显式 0 表示不限制）。
+func (c LoggingConfig) MaxCmdBytesValue() int64 {
+	if c.MaxCmdOutputBytes == nil {
+		return 1 << 20
+	}
+	return *c.MaxCmdOutputBytes
+}
+
+// KeepPlannerTranscript 返回是否保留规划器会话（默认保留）。
+func (c LoggingConfig) KeepPlannerTranscript() bool {
+	if c.PlannerTranscript == nil {
+		return true
+	}
+	return *c.PlannerTranscript
+}
+
+// KeepWorkerTranscripts 返回是否保留 worker 会话（默认保留）。
+func (c LoggingConfig) KeepWorkerTranscripts() bool {
+	if c.WorkerTranscripts == nil {
+		return true
+	}
+	return *c.WorkerTranscripts
+}
+
+// KeepEvidence 返回是否保留逐条探针证据（默认保留）。
+func (c LoggingConfig) KeepEvidence() bool {
+	if c.Evidence == nil {
+		return true
+	}
+	return *c.Evidence
+}
+
+// KeepSchedulerContext 返回是否保留调度器上下文快照（默认保留）。
+func (c LoggingConfig) KeepSchedulerContext() bool {
+	if c.SchedulerContext == nil {
+		return true
+	}
+	return *c.SchedulerContext
+}
+
+// KeepSupervisorArtifacts 返回是否保留修复会话产物（默认保留）。
+func (c LoggingConfig) KeepSupervisorArtifacts() bool {
+	if c.SupervisorArtifacts == nil {
+		return true
+	}
+	return *c.SupervisorArtifacts
 }
 
 // LLMCallLogConfig 是「每次模型调用都落盘」的开关与参数。

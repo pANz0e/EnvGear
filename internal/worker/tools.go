@@ -44,6 +44,12 @@ type ShellTool struct {
 	// maxCmds/curCmds 是「单个 stage 允许的命令条数」预算，由内核在每个 stage 开始时重置。
 	maxCmds int
 	curCmds int
+
+	// cmdLogs 控制命令完整输出的落盘策略：full | failures | off。
+	// failures 只保留失败/超时命令的日志，能显著减少文件数量。
+	cmdLogs string
+	// maxCmdBytes 是单个 stdout/stderr 文件的截断上限（0 = 不限制）。
+	maxCmdBytes int64
 }
 
 // NewShellTool 创建容器内 shell 工具。
@@ -99,6 +105,36 @@ func (t *ShellTool) BeginStage(maxCmds int) {
 	t.curCmds = 0
 }
 
+// SetLogPolicy 设置命令完整输出的落盘策略：
+// full（全保留）| failures（只保留失败/超时）| off（不落盘）。
+// maxBytes 是单文件截断上限，0 表示不限制。
+func (t *ShellTool) SetLogPolicy(policy string, maxBytes int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "full":
+		t.cmdLogs = "full"
+	case "off", "none":
+		t.cmdLogs = "off"
+	default:
+		t.cmdLogs = "failures"
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	t.maxCmdBytes = maxBytes
+}
+
+func (t *ShellTool) logPolicy() (string, int64, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	policy := t.cmdLogs
+	if policy == "" {
+		policy = "full"
+	}
+	return policy, t.maxCmdBytes, t.outDir
+}
+
 func (t *ShellTool) Name() string { return "shell" }
 
 // Slow 标记为慢操作：构建/安装可能很久，允许被放到后台。
@@ -106,10 +142,12 @@ func (t *ShellTool) Slow() bool { return true }
 
 func (t *ShellTool) Description() string {
 	return fmt.Sprintf("在容器 %s 内执行一条 shell 命令（sh -lc），返回退出码与头尾摘要。"+
-		"**完整输出会落盘**，摘要不够时用 read_log / grep_log 读全文。"+
+		"完整输出按日志策略落盘（失败命令一定保留）；摘要不够时用 read_log / grep_log 读全文。"+
 		"命令之间不共享环境变量：需要的话用绝对路径或显式 source。"+
-		"必须用 kind 标明这条命令是在**改变环境**（build）还是在**只看一眼**（probe）："+
-		"所有成功命令都会被记录并交给导出翻译；kind 帮助它判断哪些改变了最终状态。", t.container)
+		"必须用 kind 标明这条命令是在**改变环境**（build）还是在**只看一眼**（probe）；"+
+		"用 dockerfile 标明这条命令是否应进入导出的 Dockerfile："+
+		"include=必须保留（改变了最终镜像状态），exclude=纯观测，unsure=拿不准交给导出翻译判断。"+
+		"所有成功命令都会被记录并交给导出翻译；这两个标注只是帮助它判断，不会直接丢弃命令。", t.container)
 }
 
 func (t *ShellTool) Schema() string {
@@ -117,6 +155,8 @@ func (t *ShellTool) Schema() string {
 		`"command":{"type":"string","description":"要在容器内执行的命令"},` +
 		`"kind":{"type":"string","enum":["build","probe"],` +
 		`"description":"build=会改变环境（装包、写文件、编译、改配置）；probe=只观测（ls/cat/grep/ps/curl 探活等）"},` +
+		`"dockerfile":{"type":"string","enum":["include","exclude","unsure"],` +
+		`"description":"这条命令是否应进入导出的 Dockerfile：include=改变了最终镜像状态、必须保留；exclude=纯观测、不需要；unsure=拿不准，交给导出翻译判断"},` +
 		`"purpose":{"type":"string","description":"这条命令想达到什么，一句话（便于日志排查）"}},` +
 		`"required":["command","kind"]}`
 }
@@ -149,10 +189,40 @@ func ParseCommandKind(s string) (CommandKind, error) {
 	}
 }
 
+// DockerfileHint 是 worker 对「这条命令是否进 Dockerfile」的自述。
+//
+// 它只是**提示**，不是过滤器：导出翻译仍然会看到全部命令。这样既利用 worker
+// 的现场判断，又不会因为一次误标丢掉真正的修复（历史真实事故：`rm -rf /tmp/...`
+// 被标成 probe 后从镜像里消失）。
+type DockerfileHint string
+
+const (
+	DockerfileInclude DockerfileHint = "include"
+	DockerfileExclude DockerfileHint = "exclude"
+	DockerfileUnsure  DockerfileHint = "unsure"
+)
+
+// ParseDockerfileHint 校验并规范化 dockerfile 参数；未填写视为 unsure。
+func ParseDockerfileHint(s string) (DockerfileHint, error) {
+	switch DockerfileHint(strings.ToLower(strings.TrimSpace(s))) {
+	case "":
+		return DockerfileUnsure, nil
+	case DockerfileInclude:
+		return DockerfileInclude, nil
+	case DockerfileExclude:
+		return DockerfileExclude, nil
+	case DockerfileUnsure:
+		return DockerfileUnsure, nil
+	default:
+		return DockerfileUnsure, fmt.Errorf("dockerfile 取值非法: %q（只能是 include / exclude / unsure）", s)
+	}
+}
+
 type shellArgs struct {
-	Command string `json:"command"`
-	Kind    string `json:"kind"`
-	Purpose string `json:"purpose"`
+	Command    string `json:"command"`
+	Kind       string `json:"kind"`
+	Dockerfile string `json:"dockerfile"`
+	Purpose    string `json:"purpose"`
 }
 
 func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -168,8 +238,13 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	if err != nil {
 		return "", err
 	}
+	hint, err := ParseDockerfileHint(a.Dockerfile)
+	if err != nil {
+		return "", err
+	}
 	// 立刻写进结构化元数据：配方与导出都靠它，不再靠猜测。
 	tools.SetMeta(ctx, "kind", string(kind))
+	tools.SetMeta(ctx, "dockerfile", string(hint))
 
 	t.mu.Lock()
 	if t.maxCmds > 0 && t.curCmds >= t.maxCmds {
@@ -183,7 +258,11 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	seq := t.seq
 	t.mu.Unlock()
 
-	dir := filepath.Join(t.outDir, fmt.Sprintf("cmd-%03d", seq))
+	policy, maxBytes, baseDir := t.logPolicy()
+	dir := ""
+	if policy != "off" && baseDir != "" {
+		dir = filepath.Join(baseDir, fmt.Sprintf("cmd-%03d", seq))
+	}
 	res, err := t.runner.Run(ctx, exec.Spec{
 		Target:       t.container,
 		Cmd:          cmd,
@@ -195,8 +274,22 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 		return "", fmt.Errorf("命令无法执行: %w", err)
 	}
 
+	// 成功命令默认不保留完整输出（failures 策略）：工具返回里已有摘要，
+	// 而每条命令两个日志文件是产物目录膨胀的主要来源。
+	if dir != "" {
+		keep := policy == "full" || res.ExitCode != 0 || res.TimedOut
+		if !keep {
+			_ = os.RemoveAll(dir)
+			res.StdoutPath = ""
+			res.StderrPath = ""
+		} else if maxBytes > 0 {
+			truncateCaptureFile(filepath.Join(dir, "stdout.log"), maxBytes)
+			truncateCaptureFile(filepath.Join(dir, "stderr.log"), maxBytes)
+		}
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "[shell] container=%s kind=%s exit=%d duration=%s\n", t.container, kind, res.ExitCode, res.Duration.Round(time.Millisecond))
+	fmt.Fprintf(&b, "[shell] container=%s kind=%s dockerfile=%s exit=%d duration=%s\n", t.container, kind, hint, res.ExitCode, res.Duration.Round(time.Millisecond))
 	// 结构化元数据：调度器靠它判断「这条命令算不算成功」，不解析文本。
 	tools.SetMeta(ctx, "exit", strconv.Itoa(res.ExitCode))
 	if res.TimedOut {
@@ -217,7 +310,11 @@ func (t *ShellTool) Run(ctx context.Context, raw json.RawMessage) (string, error
 	b.WriteString("--- 摘要（头尾） ---\n")
 	b.WriteString(res.Summary)
 	if res.Stderr != "" && strings.TrimSpace(res.Stderr) != "" {
-		fmt.Fprintf(&b, "\nstderr 共 %d 字节，完整内容见落盘文件\n", len(res.Stderr))
+		if res.StderrPath != "" {
+			fmt.Fprintf(&b, "\nstderr 共 %d 字节，完整内容见落盘文件\n", len(res.Stderr))
+		} else {
+			fmt.Fprintf(&b, "\nstderr 共 %d 字节（日志策略未落盘）\n", len(res.Stderr))
+		}
 	}
 	return b.String(), nil
 }
@@ -461,4 +558,35 @@ func underRoot(root, p string) (string, error) {
 		return "", fmt.Errorf("路径越界（只能读 %s 之内）: %s", rootAbs, p)
 	}
 	return abs, nil
+}
+
+// truncateCaptureFile 把过大的命令日志截成「头 + 尾 + 中间截断标记」。
+// 直接截断尾部会丢掉最有用的报错，所以保留尾部。
+func truncateCaptureFile(path string, max int64) {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() <= max {
+		return
+	}
+	if max < 1024 {
+		max = 1024
+	}
+	half := max / 2
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	head := make([]byte, half)
+	n, _ := f.Read(head)
+	tail := make([]byte, half)
+	_, _ = f.ReadAt(tail, st.Size()-half)
+
+	removed := st.Size() - int64(n) - int64(len(tail))
+	marker := fmt.Sprintf("\n…[日志超过 %d 字节，中间 %d 字节已截断]…\n", max, removed)
+	out := make([]byte, 0, n+len(marker)+len(tail))
+	out = append(out, head[:n]...)
+	out = append(out, []byte(marker)...)
+	out = append(out, tail...)
+	_ = os.WriteFile(path, out, 0o644)
 }

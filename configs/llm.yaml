@@ -9,11 +9,15 @@ schema_version: "llm-config/v2"
 paths:
   output_dir: "runs"
 
-# 调度方式：pipeline（默认，确定性 DAG）| llm（可选，长会话调度智能体）
+# 调度方式：pipeline（默认，确定性 DAG）| supervised（失败时 LLM 修复）| llm（长会话调度）
 scheduler:
-  mode: pipeline            # 默认走确定性 DAG；需要 LLM 调度时改成 llm 或 --scheduler llm
+  mode: pipeline            # pipeline | supervised | llm；也可用 --scheduler 覆盖
   max_wall_clock_sec: 7200
   require_export_verify: true
+  # supervised 模式的失败修复会话预算（只在阶段失败时启动）
+  supervisor_max_steps: 8
+  supervisor_wall_clock_sec: 1800   # 要覆盖被重跑的 execute 阶段
+  supervisor_max_sessions: 2        # 单任务最多触发几次失败修复
 
 # 比赛交付：单容器、增量 Dockerfile、answer.zip
 competition:
@@ -85,7 +89,7 @@ roles:
     # 这样 tool_calls 里能看到「查了什么、读了哪一页」，而不是只有服务端摘要。
     allow_native_web_search: false
     allow_builtin_web_search: true
-    max_steps: 120
+    max_steps: 30            # 规划器实际硬上限 30；写更大也按 30 执行
   worker:
     provider: bailian
     allow_native_web_search: false
@@ -109,6 +113,14 @@ agent:
   # 单个 worker 会话的墙钟预算。启动一个慢服务（JVM/Node 预热 60~120 秒）再探活，
   # 300 秒经常不够，会在服务刚起来前就被强制收尾。
   max_wall_clock_sec: 600
+
+# 规划器的计划层预算（步数/墙钟来自 roles.planner.max_steps 与 agent.max_wall_clock_sec）
+planner:
+  max_stages: 8                  # 检查点上限（硬上限 8）
+  max_steps: 30                  # 规划器工具调用上限（硬上限 30）
+  max_wall_clock_sec: 360        # 规划器墙钟上限（硬上限 360 秒）
+  max_validation_experiments: 2  # 规划期允许的验证性实验次数（1~5）
+  max_cmds_per_stage: 80         # 计划里每个检查点的命令预算（执行侧还有 60 条下限）
 
 tools:
   allow_shell_tools: true
@@ -202,6 +214,17 @@ tools:
 # 每次模型调用的完整记录（请求增量 + 完整响应 + 未解析字段）
 # 默认开启；产物落在 runs/<任务标识>/llm/calls-*.jsonl
 logging:
+  # worker 每条命令的完整 stdout/stderr 落盘策略：
+  #   full     = 全部保留（文件最多）
+  #   failures = 只保留失败/超时命令（默认；成功命令仍有摘要与 tool_calls）
+  #   off      = 不落盘，只保留工具返回的摘要
+  worker_cmd_logs: failures
+  max_cmd_output_bytes: 1048576   # 单条命令日志上限；超出保留头尾
+  planner_transcript: true        # planner/transcript.json + raw.txt
+  worker_transcripts: true        # workers/*/transcript.json
+  evidence: true                  # 逐条探针的 stdout/stderr/result.json
+  scheduler_context: true         # scheduler/context.jsonl + last_context.json（仅 llm 模式）
+  supervisor_artifacts: true      # supervisor/ 下的修复会话产物
   llm_calls:
     enabled: true
     dir: ""                  # 空 = 跟随任务产出目录

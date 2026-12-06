@@ -176,3 +176,25 @@ func itoa(i int) string {
 	}
 	return string(b)
 }
+
+func TestParseDockerfileHint(t *testing.T) {
+	cases := map[string]DockerfileHint{
+		"":        DockerfileUnsure,
+		"include": DockerfileInclude,
+		"EXCLUDE": DockerfileExclude,
+		"unsure":  DockerfileUnsure,
+	}
+	for in, want := range cases {
+		got, err := ParseDockerfileHint(in)
+		if err != nil {
+			t.Errorf("%q 不应报错: %v", in, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
+	}
+	if _, err := ParseDockerfileHint("maybe"); err == nil {
+		t.Error("非法取值应报错")
+	}
+}

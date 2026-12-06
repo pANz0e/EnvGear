@@ -198,7 +198,7 @@ runs/<任务标识>/
 ├── input.json                任务输入
 ├── scheduler/                调度会话：system.md、transcript、context、tool_calls、decision
 ├── planner/                  规划期会话：transcript.json、tool_calls.jsonl、raw.txt
-├── workers/<容器>/           执行期会话：transcript.json、tool_calls.jsonl、stage-*.md、cmds/cmd-NNN/
+├── workers/<容器>/           执行期会话：transcript.json、tool_calls.jsonl、stage-*.md、cmds/（默认只留失败命令）
 ├── evidence/                 探针证据：每个检查点、每份物料、验收的 stdout/stderr/result
 ├── workspace/{src,poc}/      工作目录：源码与 PoC（物料来源）
 ├── llm/calls-*.jsonl         每次模型调用的请求与响应（调度器/规划器/执行者/导出）
@@ -206,6 +206,31 @@ runs/<任务标识>/
 ├── answer/task-XXXX/         比赛交付包（environment/ + trace/ + notes.md）
 └── answer.zip                比赛要求的压缩包（根目录平铺 task-XXXX/）
 ```
+
+## 规划器参数与预算
+
+规划器的「能力上限」分三层，都会在系统提示词里以具体数字出现
+（`{{.MaxSteps}}`、`{{.MaxWallClockSec}}`、`{{.MaxStages}}`、`{{.MaxCmdsPerStage}}` 等），
+模型不需要猜自己能做多少事。
+
+| 配置 | 默认/硬上限 | 作用 |
+|---|---|---|
+| `planner.max_steps` | 30（硬上限 30；未填用 `roles.planner.max_steps`） | 规划器一次会话的工具调用步数 |
+| `planner.max_wall_clock_sec` | 360（硬上限 360；未填用 `agent.max_wall_clock_sec`） | 规划器墙钟；到点后强制输出计划 JSON |
+| `planner.max_stages` | 8（硬上限 8） | 计划里的检查点数量 |
+| `planner.max_validation_experiments` | 2（上限 5） | 规划期允许的验证性实验次数（跑 PoC / 试构建） |
+| `planner.max_cmds_per_stage` | 80（上限 200） | 计划里每个检查点的命令预算；执行侧还有 60 条下限 |
+| `agent.max_retries` | 3 | 单次模型调用的可重试错误次数 |
+| `agent.tool_timeout_sec` | 180 | 规划期单条工具调用的默认超时 |
+| `agent.tool_output_max_chars` | 24000 | 回给模型的工具输出上限（完整输出仍落盘） |
+| `agent.max_context_chars` / `keep_recent_messages` | 0（自动）/ 6 | 上下文压缩阈值与保留消息数 |
+| `agent.parallel_tool_calls` / `temperature` | true / 0.2 | 并行工具调用与采样温度 |
+| `tools.shell.timeout_sec` | 120 | 规划器宿主机 shell 的单条超时 |
+| `tools.web_search.max_results` 等 | 见配置 | 检索/抓取/下载预算 |
+
+`planner.*` 只影响「计划产物」，不改模型本身的能力；步数与墙钟仍由 `roles`/`agent` 控制。
+提示词里的预算段还包含 `MaxStageRounds`、`MaxReplans`、`MaxParallelWorkers`，
+让规划器在切检查点时就把重试与并行成本算进去。
 
 ## 调度架构
 
@@ -222,6 +247,18 @@ planner → prepare → execute → verify → export → verify-export
 - `execute` 内部用 `StageGraph` 管理 DAG：直接前驱全部满足才派发，同容器串行、跨容器并行；
 - 多容器的启动依赖由 `start_after` / DAG 推导，导出时写进 compose；
 - 检查点失败时先重试（最多 2 轮），仍失败才做一次局部重规划，避免长尾。
+
+**`supervised` 是推荐的「代码 + LLM 混合」模式**（`--scheduler supervised` 或
+`scheduler.mode: supervised`）：
+
+- 正常路径仍然由代码按顺序推进，不额外调用 LLM；
+- 某个阶段失败时，启动一个**短会话修复者**，它只拿到失败阶段、错误、当前状态摘要；
+- 修复者可以直接调用 `run_prepare` / `run_execute` / `run_verify` / `run_export` /
+  `run_verify_export` / `run_planner`（可选 `shell` 做宿主机只读诊断/清理），
+  修好失败阶段后调用 `finish_supervision(repaired)`，流水线从下一阶段继续；
+- 只有失败阶段在本次会话里真正成功跑过，才允许声明 repaired；
+- 预算：`supervisor_max_steps`（默认 8）、`supervisor_wall_clock_sec`（默认 1800，
+  因为可能要重跑 execute）、`supervisor_max_sessions`（默认 2）。
 
 **LLM 调度器是可选项**（`scheduler.mode: llm` 或 `--scheduler llm`），保留给需要
 “人在环上”观察/调试的场景：它用一个长会话智能体调用同样六个阶段工具，并决定
@@ -347,7 +384,8 @@ stage 探针全过只说明「环境可能可用」；这里通过才说明「�
 
 | 谁 | 做什么 |
 |---|---|
-| 调度器 | 把 worker 执行过的**全部成功命令**（含 probe）+ 检查点结论 + 任务级验收证据 + 冻结路径 + 物料映射交给模型 |
+| 调度器 | 把 worker 执行过的**全部成功命令**（含 probe）+ dockerfile 标注 + 检查点结论 + 任务级验收证据 + 冻结路径 + 物料映射交给模型 |
+| worker | 用 `dockerfile=include/exclude/unsure` 标注每条命令是否应进入最终镜像（只是提示） |
 | 模型 | 决定哪些命令建立了最终状态（尤其是 rm/ln/chmod/sed -i 这类清理/修复动作）、合并 RUN、抽 WORKDIR、挑 CMD |
 | 调度器 | 校验结构：第一条 FROM 是基础镜像、不许 COPY 依赖目录、COPY 源必须是声明物料、外部物料不许 COPY、不许写冻结路径、有运行命令就必须有 CMD |
 
@@ -355,6 +393,10 @@ stage 探针全过只说明「环境可能可用」；这里通过才说明「�
 （`rm -rf /tmp/task-0101-poc`，worker 标了 build 但夹在 echo/ls 自检里）被模型当成
 「自检」删掉，导出的镜像完全没有修复。现在 probe 也一并给出，由模型结合
 「缺少它还会不会通过验收」判断。
+
+**worker 的 `dockerfile` 标注是提示，不是过滤器**：标了 `exclude` 但内容看起来会改状态
+（不是纯观测）的命令，会单独列在「必须复核」段里，防止一次误标丢掉真正的修复。
+`unsure`（默认）和旧配方都按「交给模型判断」处理。
 
 单容器产物**不生成 compose**：`export/Dockerfile` + `export/assets/`。
 多容器才生成 `compose.yaml`。
@@ -533,8 +575,28 @@ client := llmlog.Wrap(llm.NewOpenAI(opts), recorder, "planner")
 `resume` / `reexport` 也会重新挂上记录器，因此断点续跑后的调用同样会落盘。
 调度器的完整上下文另外保存在 `scheduler/context.jsonl`（每次请求一行）。
 
-开关与参数在 `configs/llm.yaml` 的 `logging.llm_calls` 下，默认开启、默认脱敏。
+开关与参数在 `configs/llm.yaml` 的 `logging` 下，默认开启、默认脱敏。
 细节见 [`docs/llm-call-log.md`](docs/llm-call-log.md)。
+
+### 日志裁剪（文件数与体积）
+
+产物目录里最容易膨胀的是「每条 worker 命令两个日志文件」和「每条探针三个证据文件」。
+`logging` 提供显式开关：
+
+| 配置 | 默认 | 作用 |
+|---|---|---|
+| `worker_cmd_logs` | `failures` | `full` 全保留；`failures` 只保留失败/超时命令；`off` 完全不落盘 |
+| `max_cmd_output_bytes` | 1 MiB | 单条命令 stdout/stderr 上限，超出保留头尾并写截断标记 |
+| `planner_transcript` | true | `planner/transcript.json` + `raw.txt` |
+| `worker_transcripts` | true | `workers/*/transcript.json` |
+| `evidence` | true | 逐条探针的 `stdout.log` / `stderr.log` / `result.json` |
+| `scheduler_context` | true | `scheduler/context.jsonl` + `last_context.json`（仅 llm 模式） |
+| `supervisor_artifacts` | true | `supervisor/` 下的修复会话产物 |
+| `llm_calls.enabled` | true | 每次模型调用的 JSONL 记录 |
+
+默认 `worker_cmd_logs: failures` 是相对旧行为的主动裁剪：成功命令仍有
+`tool_calls.jsonl` 里的参数/摘要/退出码，只有完整 stdout/stderr 不再常驻。
+比赛需要完整 Trace 时把它改回 `full`，或只把 `evidence` 打开。
 
 ## 配置说明
 

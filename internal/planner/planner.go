@@ -32,6 +32,18 @@ type Request struct {
 	MaxStages     int
 	MaxRepair     int // 计划解析/校验失败后的修复轮次上限
 
+	// 以下预算是「本次会话真实可用的硬上限」，会原样写进系统提示词。
+	// 让模型在规划阶段就知道能调用多少次工具、能写多少个检查点，
+	// 比事后在代码里截断更有效。
+	MaxSteps                int
+	MaxWallClockSec         int
+	MaxValidationExperiment int
+	MaxCmdsPerStage         int
+	MaxStageRounds          int
+	MaxReplans              int
+	ShellTimeoutSec         int
+	MaxParallelWorkers      int
+
 	// SearchBackend 是实际可用的检索后端名，用于如实填写溯源信息。
 	SearchBackend string
 	// NativeSearch 表示服务商是否提供了原生检索。
@@ -84,6 +96,31 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 	if req.MaxRepair == 0 {
 		req.MaxRepair = 2
 	}
+	// 预算字段允许调用方不填；这里补默认值，保证提示词里永远有具体数字。
+	if req.MaxSteps <= 0 {
+		req.MaxSteps = 30
+	}
+	if req.MaxWallClockSec <= 0 {
+		req.MaxWallClockSec = 360
+	}
+	if req.MaxValidationExperiment <= 0 {
+		req.MaxValidationExperiment = 2
+	}
+	if req.MaxCmdsPerStage <= 0 {
+		req.MaxCmdsPerStage = 80
+	}
+	if req.MaxStageRounds <= 0 {
+		req.MaxStageRounds = 2
+	}
+	if req.MaxReplans < 0 {
+		req.MaxReplans = 0
+	}
+	if req.ShellTimeoutSec <= 0 {
+		req.ShellTimeoutSec = 120
+	}
+	if req.MaxParallelWorkers <= 0 {
+		req.MaxParallelWorkers = 4
+	}
 
 	sourceMode := "unknown"
 	if looksLikeSourceRef(req.RawInput) {
@@ -91,14 +128,23 @@ func (p *Planner) Plan(ctx context.Context, req Request) (*Result, error) {
 	}
 
 	vars := map[string]string{
-		"TaskID":        req.TaskID,
-		"RawInput":      req.RawInput,
-		"SourceMode":    sourceMode,
-		"WorkspaceDir":  req.WorkspaceDir,
-		"StagingDir":    req.StagingDir,
-		"PocDir":        req.PocDir,
-		"AllowAutofill": strconv.FormatBool(req.AllowAutofill),
-		"MaxStages":     strconv.Itoa(req.MaxStages),
+		"TaskID":                  req.TaskID,
+		"RawInput":                req.RawInput,
+		"SourceMode":              sourceMode,
+		"WorkspaceDir":            req.WorkspaceDir,
+		"StagingDir":              req.StagingDir,
+		"PocDir":                  req.PocDir,
+		"AllowAutofill":           strconv.FormatBool(req.AllowAutofill),
+		"MaxStages":               strconv.Itoa(req.MaxStages),
+		"MaxSteps":                strconv.Itoa(req.MaxSteps),
+		"MaxWallClockSec":         strconv.Itoa(req.MaxWallClockSec),
+		"MaxWallClockMin":         strconv.Itoa((req.MaxWallClockSec + 59) / 60),
+		"MaxValidationExperiment": strconv.Itoa(req.MaxValidationExperiment),
+		"MaxCmdsPerStage":         strconv.Itoa(req.MaxCmdsPerStage),
+		"MaxStageRounds":          strconv.Itoa(req.MaxStageRounds),
+		"MaxReplans":              strconv.Itoa(req.MaxReplans),
+		"ShellTimeoutSec":         strconv.Itoa(req.ShellTimeoutSec),
+		"MaxParallelWorkers":      strconv.Itoa(req.MaxParallelWorkers),
 	}
 
 	p.log.Info("开始规划", "task", req.TaskID, "source_mode", sourceMode)

@@ -49,13 +49,6 @@ func plannerWallClock(configured int) time.Duration {
 	return d
 }
 
-func plannerMaxStepsFor(configured int) int {
-	if configured <= 0 || configured > plannerMaxSteps {
-		return plannerMaxSteps
-	}
-	return configured
-}
-
 // PlannerPhase 是流水线的第一个阶段：跑规划器，产出计划。
 type PlannerPhase struct {
 	cfg      *config.File
@@ -120,13 +113,18 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 
 	// 先建智能体，再把「派生子智能体」工具补进注册表——
 	// 子智能体工具需要持有智能体本身，因此注册顺序必须如此。
+	maxSteps := s.cfg.Planner.MaxStepsValue(s.resolved.MaxSteps)
+	wall := plannerWallClock(s.cfg.Agent.MaxWallClockS)
+	if s.cfg.Planner.MaxWallClockSec > 0 {
+		wall = s.cfg.Planner.MaxWallClockValue(s.cfg.Agent.MaxWallClockS)
+	}
 	ag, err := agent.New(agent.Options{
 		Name: "planner",
 		// 用日志装饰器包一层：智能体本身不需要知道日志存在。
 		Client:          llmlog.Wrap(s.buildClient(), st.LLMLog, "planner"),
 		Prompts:         s.prompts,
 		Registry:        recon.Registry,
-		MaxSteps:        plannerMaxStepsFor(s.resolved.MaxSteps),
+		MaxSteps:        maxSteps,
 		MaxContextChar:  contextChars,
 		KeepRecent:      s.cfg.Agent.KeepRecentMsgs,
 		MaxRetries:      s.cfg.Agent.RetriesValue(),
@@ -135,7 +133,7 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 		ParallelTools:   s.cfg.Agent.ParallelEnabled(),
 		Temperature:     floatPtr(s.cfg.Agent.TemperatureValue()),
 		NativeWebSearch: s.resolved.NativeWeb,
-		MaxWallClock:    plannerWallClock(s.cfg.Agent.MaxWallClockS),
+		MaxWallClock:    wall,
 		FinalInstruction: "已达到探索预算。请立即基于已有事实输出完整的计划 JSON；" +
 			"不要再调用工具、不要解释、不要代码块围栏。",
 		Logger: st.Log,
@@ -149,18 +147,41 @@ func (s *PlannerPhase) Run(ctx context.Context, st *RunState) error {
 
 	pl := planner.New(ag, s.prompts, st.Log)
 
+	// 把「模型真正可用的预算」传进提示词。硬上限在 agent/execute 里已经存在，
+	// 但模型看不到就会写出超出预算的计划（例如 8 个检查点、每个 100 条命令）。
+	wallSec := int(wall.Seconds())
+	stageRounds := s.cfg.Tools.Runtime.StageMaxRounds
+	if stageRounds <= 0 {
+		stageRounds = 2
+	}
+	if stageRounds > 2 {
+		stageRounds = 2
+	}
+	maxReplans := s.cfg.Tools.Runtime.MaxReplans
+	if maxReplans < 0 {
+		maxReplans = 0
+	}
+
 	req := planner.Request{
-		TaskID:           st.Task.ID,
-		RawInput:         st.Task.RawInput,
-		WorkspaceDir:     st.WorkspaceDir,
-		PocDir:           filepath.Join(st.WorkspaceDir, "poc"),
-		StagingDir:       st.StagingDir,
-		AllowAutofill:    st.Task.AllowAutofill,
-		MaxStages:        plannerStageLimit,
-		MaxRepair:        3,
-		SearchBackend:    backendName,
-		NativeSearch:     s.resolved.NativeWeb,
-		ExtraInstruction: strings.TrimSpace(s.extraInstruction),
+		TaskID:                  st.Task.ID,
+		RawInput:                st.Task.RawInput,
+		WorkspaceDir:            st.WorkspaceDir,
+		PocDir:                  filepath.Join(st.WorkspaceDir, "poc"),
+		StagingDir:              st.StagingDir,
+		AllowAutofill:           st.Task.AllowAutofill,
+		MaxStages:               s.cfg.Planner.MaxStagesValue(),
+		MaxRepair:               3,
+		MaxSteps:                maxSteps,
+		MaxWallClockSec:         wallSec,
+		MaxValidationExperiment: s.cfg.Planner.MaxValidationExperimentsValue(),
+		MaxCmdsPerStage:         s.cfg.Planner.MaxCmdsPerStageValue(),
+		MaxStageRounds:          stageRounds,
+		MaxReplans:              maxReplans,
+		ShellTimeoutSec:         s.cfg.Tools.Shell.TimeoutSec,
+		MaxParallelWorkers:      s.cfg.Tools.Runtime.MaxParallelWorkers,
+		SearchBackend:           backendName,
+		NativeSearch:            s.resolved.NativeWeb,
+		ExtraInstruction:        strings.TrimSpace(s.extraInstruction),
 	}
 	if st.Plan != nil {
 		// 重规划 / 校验失败后重试：把上一版计划交给它，避免从零重新探索。
@@ -257,36 +278,7 @@ func (s *PlannerPhase) buildClient() llm.Client {
 }
 
 func (s *PlannerPhase) buildToolEnv(st *RunState) *tools.Env {
-	// 规划器的工作根目录 = 任务工作目录。
-	//
-	// 它既能读写 workspace 里的东西（源码/POC/下载物），又能**只读**访问
-	// 工作目录之外的绝对路径——用户会在自然语言里直接给出源码位置，
-	// 规划器必须能去确认那个路径。
-	root := st.WorkspaceDir
-	if root == "" {
-		root = st.OutDir
-	}
-	wt := s.cfg.Tools
-	return &tools.Env{
-		RootDir:      root,
-		StagingDir:   st.StagingDir,
-		AllowShell:   wt.AllowShellTools,
-		AllowAbsRead: true,
-		HTTP:         newHTTPClient(wt.WebFetch.MaxRedirects, wt.WebFetch.TimeoutS),
-		DownloadHTTP: newHTTPClient(wt.WebFetch.MaxRedirects, wt.Download.TimeoutS),
-		Limits: tools.Limits{
-			MaxFetchBytes:      wt.WebFetch.MaxBytes,
-			MaxTotalFetchBytes: wt.WebFetch.MaxTotalBytes,
-			MaxDownloadBytes:   wt.Download.MaxBytes,
-			MaxReadBytes:       wt.FS.ReadMaxBytes,
-			MaxListItems:       wt.FS.ListMaxItems,
-			GrepMaxHits:        wt.FS.GrepMaxHits,
-			GrepMaxFileBytes:   int64(wt.FS.GrepMaxFileM) << 20,
-			MaxRedirects:       wt.WebFetch.MaxRedirects,
-			UserAgent:          wt.WebFetch.UserAgent,
-			DenyPrivate:        wt.WebFetch.DenyPrivateEnabled(),
-		},
-	}
+	return buildToolEnv(s.cfg, st)
 }
 
 func newHTTPClient(maxRedirects, timeoutSec int) *http.Client {
@@ -522,15 +514,19 @@ func (s *PlannerPhase) writeArtifacts(st *RunState, res *planner.Result) error {
 		return err
 	}
 	if res.RunResult != nil {
-		if err := writeJSON(filepath.Join(plannerDir, "transcript.json"), res.RunResult.Messages); err != nil {
-			return err
-		}
-		if err := writeToolCalls(filepath.Join(plannerDir, "tool_calls.jsonl"), res.RunResult.ToolRecords); err != nil {
-			return err
+		if st.keepPlannerTranscript() {
+			if err := writeJSON(filepath.Join(plannerDir, "transcript.json"), res.RunResult.Messages); err != nil {
+				return err
+			}
+			if err := writeToolCalls(filepath.Join(plannerDir, "tool_calls.jsonl"), res.RunResult.ToolRecords); err != nil {
+				return err
+			}
 		}
 	}
-	if err := writeText(filepath.Join(plannerDir, "raw.txt"), res.RawAnswer); err != nil {
-		return err
+	if st.keepPlannerTranscript() {
+		if err := writeText(filepath.Join(plannerDir, "raw.txt"), res.RawAnswer); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -46,6 +46,10 @@ type exportSpec struct {
 	// Unbuildable 是构建期办不到的构建命令（依赖同网络的其他容器）。
 	Unbuildable []exportCommand
 
+	// ExcludedChanges 是 worker 标了 exclude、但看起来会改变状态（非纯观测）的命令。
+	// 不直接丢弃，而是单独列给翻译模型复核，避免误标导致修复丢失。
+	ExcludedChanges []exportCommand
+
 	// DependencyDirs 是依赖/产物目录，禁止 COPY（必须由 RUN 安装或生成）。
 	DependencyDirs []string
 
@@ -161,12 +165,15 @@ type exportMaterial struct {
 
 // exportCommand 是一条原始命令及其出处。
 type exportCommand struct {
-	Seq     int
-	Stage   string
-	Phase   string
-	Kind    string
-	Purpose string
-	Command string
+	Seq   int
+	Stage string
+	Phase string
+	Kind  string
+	// DockerfileHint 是 worker 对「这条命令是否进 Dockerfile」的提示：
+	// include | exclude | unsure。它只是提示，模型仍会看到全部命令。
+	DockerfileHint string
+	Purpose        string
+	Command        string
 }
 
 // buildExportSpec 从配方里抽出某个容器的结构化事实。
@@ -222,15 +229,26 @@ func buildExportSpec(c contracts.Container, mounts []contracts.Mount, entries []
 		}
 
 		kind := strings.ToLower(strings.TrimSpace(e.Kind))
+		hint := strings.ToLower(strings.TrimSpace(e.Dockerfile))
+		if hint == "" {
+			hint = "unsure"
+		}
 		item := exportCommand{
-			Seq:     e.Seq,
-			Stage:   e.Stage,
-			Phase:   e.Phase,
-			Kind:    kind,
-			Purpose: strings.TrimSpace(e.Purpose),
-			Command: cmd,
+			Seq:            e.Seq,
+			Stage:          e.Stage,
+			Phase:          e.Phase,
+			Kind:           kind,
+			DockerfileHint: hint,
+			Purpose:        strings.TrimSpace(e.Purpose),
+			Command:        cmd,
 		}
 		spec.All = append(spec.All, item)
+
+		// worker 明确说「不进 Dockerfile」，但命令看起来会改状态：不要按标注丢弃，
+		// 单独列出来让翻译模型复核（真实事故：`rm -rf /tmp/...` 被误标成 probe）。
+		if hint == "exclude" && !isDiagnosticOnly(cmd) {
+			spec.ExcludedChanges = append(spec.ExcludedChanges, item)
+		}
 
 		switch {
 		case refsPeer(cmd, peers):
@@ -407,11 +425,26 @@ func (s *exportSpec) prompt() string {
 		if kind == "" {
 			kind = "未标注"
 		}
-		fmt.Fprintf(&b, "%d. [%s/%s] kind=%s\n", c.Seq, c.Stage, c.Phase, kind)
+		hint := c.DockerfileHint
+		if hint == "" {
+			hint = "unsure"
+		}
+		fmt.Fprintf(&b, "%d. [%s/%s] kind=%s dockerfile=%s\n", c.Seq, c.Stage, c.Phase, kind, hint)
 		if c.Purpose != "" {
 			fmt.Fprintf(&b, "   purpose: %s\n", c.Purpose)
 		}
 		fmt.Fprintf(&b, "%s\n\n", c.Command)
+	}
+
+	if len(s.ExcludedChanges) > 0 {
+		b.WriteString("## worker 标了 exclude、但看起来会改变状态的命令（必须复核）\n")
+		b.WriteString("下面的命令被 worker 标注为「不需要进 Dockerfile」，但按内容看不是纯观测。\n")
+		b.WriteString("不要因为标注就丢弃：如果它改变了最终镜像状态，必须翻译进 Dockerfile；\n")
+		b.WriteString("如果确认只是运行期诊断，请在最终 Dockerfile 的注释里说明为什么排除。\n")
+		for _, c := range s.ExcludedChanges {
+			fmt.Fprintf(&b, "- [%s/%s] %s\n", c.Stage, c.Phase, c.Command)
+		}
+		b.WriteString("\n")
 	}
 
 	if len(s.Unbuildable) > 0 {

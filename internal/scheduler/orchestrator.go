@@ -688,6 +688,9 @@ func (o *Orchestrator) initialUserMessage(resume bool) string {
 }
 
 func (o *Orchestrator) recordContext(msgs []llm.Message) {
+	if o.st != nil && !o.st.keepSchedulerContext() {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	dir := filepath.Join(o.st.OutDir, "scheduler")

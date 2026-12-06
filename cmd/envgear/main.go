@@ -87,12 +87,14 @@ run（= plan，同义名）选项:
   --api-key string       临时覆盖密钥（避免密钥落盘）
   --skip-checks          跳过环境自检
   --require-runtime      容器运行时缺失时视为硬失败
-  --scheduler string     pipeline（默认）| llm，覆盖配置里的 scheduler.mode
+  --scheduler string     pipeline（默认）| supervised | llm，覆盖配置里的 scheduler.mode
   --log-level string     debug | info | warn | error（默认 info）
 
 流水线默认按固定顺序执行：planner → prepare → execute → verify → export → verify-export，
-任一阶段失败才回到规划器重规划。--scheduler llm 或配置 scheduler.mode: llm 时，
-由 LLM 调度器根据结果决定下一步；它不会重复已完成且已验证的阶段。
+任一阶段失败才回到规划器重规划。--scheduler supervised 时，失败阶段先交给一个短会话
+LLM 修复者（可调用阶段工具重试/重规划），修好后继续流水线；--scheduler llm 或配置
+scheduler.mode: llm 时，由长会话 LLM 调度器根据结果决定下一步；它不会重复已完成且
+已验证的阶段。
 中途 Ctrl+C / kill 时现场会保留在 runs/<id>/（plan.json、recipe.jsonl、
 state.json、scheduler/、workers/、evidence/），用 envgear resume --run runs/<id> 继续。
 
@@ -136,7 +138,7 @@ func addCommonFlags(fs *flag.FlagSet, c *commonFlags) {
 	fs.BoolVar(&c.skipChecks, "skip-checks", false, "跳过环境自检")
 	fs.BoolVar(&c.requireRuntime, "require-runtime", false, "容器运行时缺失视为硬失败")
 	fs.StringVar(&c.logLevel, "log-level", "info", "日志级别")
-	fs.StringVar(&c.schedulerMode, "scheduler", "", "调度方式：pipeline（默认）| llm")
+	fs.StringVar(&c.schedulerMode, "scheduler", "", "调度方式：pipeline（默认）| supervised | llm")
 }
 
 func runPlan(args []string) error {

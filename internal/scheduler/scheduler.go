@@ -302,14 +302,20 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 	}
 
 	// ---- 流水线 ----
-	// 两种调度方式共用同一套阶段实现：
-	//   pipeline —— 固定的六阶段顺序（默认）
-	//   llm      —— 由长会话调度智能体决定何时调用哪个阶段（可选）
+	// 三种调度方式共用同一套阶段实现：
+	//   pipeline   —— 固定的六阶段顺序（默认）
+	//   supervised —— 固定顺序 + 阶段失败时交给短会话 LLM 修复
+	//   llm        —— 由长会话调度智能体决定何时调用哪个阶段（可选）
 	if s.useLLMScheduler() {
 		return s.runOrchestrated(ctx, state)
 	}
 
 	logger.Info("开始流水线", "stages", s.phaseNames())
+	maxSupervisions := 0
+	if s.useSupervisor() && s.opts.Config != nil {
+		maxSupervisions = s.opts.Config.Scheduler.SupervisorSessionsValue()
+	}
+	supervisions := 0
 	start := time.Now()
 	for _, st := range s.phases {
 		stageStart := time.Now()
@@ -317,6 +323,18 @@ func (s *Scheduler) Run(ctx context.Context, task *Task) (*RunState, error) {
 		// 进阶段前先把「走到哪了」落盘：硬杀（kill -9）也能留下上一阶段的完整进度。
 		SaveRunState(state, st.Name())
 		if err := st.Run(ctx, state); err != nil {
+			if maxSupervisions > 0 && supervisions < maxSupervisions {
+				supervisions++
+				logger.Warn("阶段失败，交给修复会话", "stage", st.Name(), "err", err,
+					"session", supervisions, "max", maxSupervisions)
+				if s.supervisePhaseFailure(ctx, state, st.Name(), err) {
+					SaveRunState(state, st.Name()+"(done)")
+					SaveRunState(state, st.Name()+"(supervised)")
+					logger.Info("阶段修复成功，继续流水线", "stage", st.Name())
+					continue
+				}
+				logger.Warn("修复会话未能修复，按原失败处理", "stage", st.Name())
+			}
 			logger.Error("阶段失败", "stage", st.Name(), "err", err)
 			SaveRunState(state, st.Name()+"(failed)")
 			WriteUsage(state)
@@ -362,17 +380,36 @@ func (s *Scheduler) cleanupSnapshotsOnSuccess(ctx context.Context, st *RunState)
 	}
 }
 
-// useLLMScheduler 判断本次是否走 LLM 调度。
+// useLLMScheduler 判断本次是否走完整的 LLM 调度会话。
 func (s *Scheduler) useLLMScheduler() bool {
 	// --plan 是「跳过规划、反复调执行/导出」的调试入口，保留固定流水线语义。
 	if s.opts.PlanFile != "" {
 		return false
 	}
+	return s.schedulerMode() == "llm"
+}
+
+// useSupervisor 判断是否启用「阶段失败修复会话」。
+func (s *Scheduler) useSupervisor() bool {
+	if s.opts.PlanFile != "" {
+		return false
+	}
+	return s.schedulerMode() == "supervised"
+}
+
+func (s *Scheduler) schedulerMode() string {
 	mode := strings.ToLower(strings.TrimSpace(s.opts.SchedulerMode))
 	if mode == "" && s.opts.Config != nil {
 		mode = s.opts.Config.Scheduler.SchedulerMode()
 	}
-	return mode != "pipeline" && mode != "fixed"
+	switch mode {
+	case "llm":
+		return "llm"
+	case "supervised", "supervise":
+		return "supervised"
+	default:
+		return "pipeline"
+	}
 }
 
 // runOrchestrated 用一个长会话调度智能体跑完整任务。
