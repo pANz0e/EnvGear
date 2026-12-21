@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -31,14 +32,18 @@ type PublishedPort struct {
 
 // Service 是一个要运行的容器。
 type Service struct {
-	Name    string
-	Image   string
-	Command []string
-	WorkDir string
-	Env     map[string]string
-	CPUs    float64
-	Memory  string // 形如 "2Gi" / "512Mi" / "1g"
-	Ports   []PublishedPort
+	Name  string
+	Image string
+	// Entrypoint 非空时覆盖镜像自带的 ENTRYPOINT。
+	// 常驻命令必须同时覆写 entrypoint——否则镜像入口是 sh 时，
+	// command 会被当成 sh 的脚本参数（`sh sleep infinity` 报 cannot open sleep）。
+	Entrypoint []string
+	Command    []string
+	WorkDir    string
+	Env        map[string]string
+	CPUs       float64
+	Memory     string // 形如 "2Gi" / "512Mi" / "1g"
+	Ports      []PublishedPort
 	// DependsOn 是启动顺序依赖（compose 的 depends_on），只保证「先启动」，
 	// 不保证「已就绪」——就绪仍由 ready_probe 判定。
 	DependsOn []string
@@ -57,6 +62,14 @@ type ControlPlane struct {
 	DockerBin string
 	// WorkDir 是写 compose 文件的位置（通常是任务产出目录）。
 	WorkDir string
+	// Logf 是可选日志回调（未设置时静默）。控制面不直接依赖 slog，
+	// 保持 container 包只讲容器语义。
+	Logf func(format string, args ...any)
+
+	// kaMu / keepAlive 缓存「每个镜像用哪条常驻命令」的探测结果，
+	// 同一任务里同镜像只探一次。
+	kaMu      sync.Mutex
+	keepAlive map[string]*keepAliveSpec
 }
 
 // NewControlPlane 创建控制面。
@@ -119,6 +132,7 @@ type composeFile struct {
 type composeService struct {
 	Image         string            `yaml:"image"`
 	ContainerName string            `yaml:"container_name"`
+	Entrypoint    []string          `yaml:"entrypoint,omitempty"`
 	Command       []string          `yaml:"command,omitempty"`
 	WorkingDir    string            `yaml:"working_dir,omitempty"`
 	Environment   map[string]string `yaml:"environment,omitempty"`
@@ -150,6 +164,7 @@ func buildCompose(topo Topology) *composeFile {
 		svc := composeService{
 			Image:         s.Image,
 			ContainerName: ContainerName(topo.Project, s.Name),
+			Entrypoint:    s.Entrypoint,
 			Command:       s.Command,
 			WorkingDir:    s.WorkDir,
 			Environment:   s.Env,
@@ -158,11 +173,6 @@ func buildCompose(topo Topology) *composeFile {
 			Networks:      []string{netKey},
 			DependsOn:     s.DependsOn,
 		}
-		if len(svc.Command) == 0 {
-			// 空壳常驻：容器生命周期与命令生命周期解耦，worker 后续用 exec 在里面干活。
-			svc.Command = []string{"sleep", "infinity"}
-		}
-
 		for _, p := range s.Ports {
 			if p.ContainerPort <= 0 {
 				continue
@@ -230,6 +240,9 @@ func (c *ControlPlane) writeCompose(topo Topology) (string, error) {
 // 启动完成后容器以 sleep infinity 常驻：worker 后续都用 docker exec 在里面执行，
 // 容器不会因为某条命令结束而退出，重试也不必重建容器。
 func (c *ControlPlane) Prepare(ctx context.Context, topo Topology) error {
+	// 空壳容器必须有一个不会退出的前台进程；具体用什么命令按镜像探测决定
+	// （见 keepalive.go：优先 /bin/sleep infinity，并覆写 entrypoint 以绕开镜像入口）。
+	c.applyKeepAlive(ctx, &topo)
 	path, err := c.writeCompose(topo)
 	if err != nil {
 		return err

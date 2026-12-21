@@ -118,7 +118,10 @@ func (p *PreparePhase) Run(ctx context.Context, st *RunState) error {
 			return err
 		}
 		if !running {
-			return fmt.Errorf("容器 %s 未处于运行状态", c.Name)
+			// 常驻命令失效（镜像里没有 sleep、或镜像入口立即返回）时容器会马上退出，
+			// 只报「未处于运行状态」无法定位；把退出码与最近日志一起带上。
+			detail := cp.ExitDetail(ctx, st.ResolveTarget(c.Name))
+			return fmt.Errorf("容器 %s 未处于运行状态%s", c.Name, detail)
 		}
 		if err := checkContainerReady(ctx, st, c); err != nil {
 			return err
@@ -317,7 +320,13 @@ func intPtr(v int) *int { return &v }
 // 统一入口：所有创建 ControlPlane 的地方都走它，避免某条路径漏配代理
 // 导致「这条路上镜像拉不下来」这种难查的问题。
 func newControlPlane(st *RunState) *container.ControlPlane {
-	return container.NewControlPlane(st.OutDir)
+	cp := container.NewControlPlane(st.OutDir)
+	if st != nil && st.Log != nil {
+		cp.Logf = func(format string, args ...any) {
+			st.Log.Info(fmt.Sprintf(format, args...))
+		}
+	}
+	return cp
 }
 
 // prepareOfficial 用项目自带的 docker 资产把环境拉起来。
