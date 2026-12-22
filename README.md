@@ -1,453 +1,283 @@
 # EnvGear
 
-面向「环境构建 / 漏洞复现」的多智能体系统：给一句自然语言任务，它规划、起容器、派执行智能体把环境搭出来、
-验收、最后交付「能复现的 Dockerfile / 官方部署文件 + 一份怎么用的说明书」。
+**给一句自然语言任务，交付一个真实可运行、可复现的环境。**
 
-支持两类任务：
+EnvGear 是一个面向「环境构建 / 漏洞复现」的多智能体系统。它会把用户的任务描述拆成可机器验证的计划，启动 Docker 拓扑，派出执行智能体在容器内一步步搭环境，用探针和任务级验收确认环境真的可用，最后导出 Dockerfile 或官方部署文件，并附上一份使用说明。
+
+典型用途：
+
+- 复现某个 CVE，并留下可重复触发的证据与靶场
+- 把一个开源项目从源码跑起来，验证入口和仓库测试
+- 为后续的 agent / 评测任务准备一个可重建的运行环境
+
+---
+
+## 支持的两种任务
 
 | 任务类型 | 目标 | 验收重点 |
 |---|---|---|
-| `cve_repro` | 在真实组件上复现某个 CVE | 用 PoC 触发并拿到**具体证据**（不是「返回 200」） |
-| `project_run` | 把一个项目跑起来 | 打到**用户可见入口**（首页/接口），并尽量跑一遍仓库自带测试 |
+| `cve_repro` | 在真实组件上复现某个 CVE | 用 PoC 触发并取得具体证据，修复版应不触发 |
+| `project_run` | 把项目跑起来 | 访问用户可见入口，并尽量执行仓库自带测试 |
 
-## 快速开始
+任务描述里可以直接给出源码或 PoC 的本地路径，规划器会解析路径、确认存在，再把它们作为物料写进计划。
 
-```powershell
-cd EnvGear
+---
 
-# 1. 配好密钥（不要写进配置文件）
-$env:DEEPSEEK_API_KEY = "sk-..."
+## 工作流程
 
-# 2. 需要代理时
-$env:HTTPS_PROXY = "http://127.0.0.1:7897"
-
-# 3. 环境自检（不调用模型，不花钱）
-go run ./cmd/envgear doctor
-
-# 4. 一条命令跑完：规划 → 起环境 → 执行 → 验收 → 导出 → 导出验证 → 使用说明
-go run ./cmd/envgear run --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
-
-# 5. 任务描述也可以从文件读
-go run ./cmd/envgear run --task-file task.txt --id my-task
-
-# 6. 中途 Ctrl+C / kill 之后，从断点继续（已通过的里程碑会自动跳过）
-go run ./cmd/envgear resume --run runs/my-task
-
-# 7. 只想重跑导出相关阶段（调试翻译）
-go run ./cmd/envgear reexport --run runs/my-task --phases export,verify-export
+```text
+自然语言任务
+    │
+    ▼
+[planner]        侦察、检索、取物料，产出计划（guide/v2）
+    │
+    ▼
+[prepare]        起容器 / 准备官方部署资产，复制物料，等待就绪
+    │
+    ▼
+[execute]        使用轻量级DAG将任务拆分为连续阶段 → worker 容器内执行 → 探针判定
+    │
+    ▼
+[verify]         任务级验收（llm给出的测试脚本或者仓库自带的测试脚本）
+    │
+    ▼
+[export]         构建配方 → Dockerfile / 官方 compose
+    │
+    ▼
+[verify-export]  用导出物重建、启动，并再跑一遍任务验收
+    │
+    ▼
+runs/<任务ID>/    环境 + 部署产物 + 证据 + 报告 + USAGE.md
 ```
 
-源码 / PoC 的位置**不需要额外参数**：直接写在任务描述里（「源码在 `D:\proj\foo`」「PoC 我放在 `E:\poc.jar`」），
-规划器会自己解析路径、确认存在，再写进计划。
-
-## 构建与交叉编译
-
-### 版本要求
-
-`go.mod` 声明 `go 1.21`，依赖只有 `gopkg.in/yaml.v3`，没有 cgo、没有 build tag。
-
-| 工具链 | 结果 |
+| 阶段 | 职责 |
 |---|---|
-| **< 1.21** | **直接拒绝**：`go.mod` 的 `go` 指令是硬门槛，1.20 及更早会报 `go.mod file requires go >= 1.21`，连编译都不会开始 |
-| **1.21** | 基线版本（本仓库实测 `go1.21.5`） |
-| **≥ 1.22** | 可以编译，但**语言语义由 `go` 指令决定，不是工具链**。Go 1.22 改了 `for` 循环变量作用域，只要 `go.mod` 还写 `go 1.21`，用 1.23 编译仍按旧语义。想启用新语义必须显式升 `go` 指令——那会连带改变依赖的兼容性与 `go.sum` |
-| 代码实际用到的新特性 | 泛型（`sortedKeys[V any]`）、`strings.Cut`（均为 1.18+），所以语言特性下限是 1.18，但被 `go` 指令抬到了 1.21 |
+| `planner` | 用文件系统、联网、物料工具做侦察；产出带容器、物料、网络、里程碑、验收与使用说明的计划 |
+| `prepare` | 按计划创建 compose 拓扑并启动；或按官方 compose 启动；准备镜像、复制物料、检查就绪与端口映射 |
+| `execute` | 把计划物化成 DAG；按容器派发 worker；每个里程碑由内核实跑探针判定，成功后提交快照 |
+| `verify` | 执行任务级验收；结果分为 `pass` / `fail` / `invalid` / `inconclusive` / `skipped` |
+| `export` | 从构建配方生成 Dockerfile 与 compose；官方模式则原样交付官方 docker 资产 |
+| `verify-export` | 重新构建并启动导出物，再跑一次任务级验收，证明「翻译出来的环境同样可用」 |
 
-另外两条与版本相关的坑：
+所有阶段都实现同一个 `PipelinePhase` 接口，由 `internal/scheduler` 串联；阶段之间只通过 `RunState` 共享状态，互不直接调用。
 
-- **`GOTOOLCHAIN`（1.21 起）**：若 `go.mod` 里出现 `toolchain` 指令，`go` 会尝试**自动下载**对应工具链。
-  离线/受限网络下这会失败——固定本机工具链请设 `GOTOOLCHAIN=local`。本仓库没有 `toolchain` 指令。
-- **别用不同版本混跑 `go mod tidy`**：不同 Go 版本 tidy 出的 `go.sum` 可能不同（是否写 `toolchain` 行等）。
-  固定一个工具链重跑并提交，避免互相覆盖。
+---
 
-### 离线构建
+## 两条部署路径
 
-只有一个依赖。离线环境先把模块抓下来：
-
-```bash
-go mod download          # 或 go mod vendor 后用 -mod=vendor
-```
-
-### Windows
-
-```powershell
-# 最简
-go build -o envgear.exe ./cmd/envgear
-
-# 发布用：去掉绝对路径、剥离符号表（实测 8.2 MB）
-go build -trimpath -ldflags "-s -w" -o envgear.exe ./cmd/envgear
-
-# 校验
-.\envgear.exe doctor
-```
-
-### Linux
-
-```bash
-# 最简（无 cgo，静态链接）
-CGO_ENABLED=0 go build -o envgear ./cmd/envgear
-
-# 发布用
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o envgear ./cmd/envgear
-
-# 校验
-./envgear doctor
-```
-
-### 交叉编译
-
-没有 cgo，交叉编译不需要额外工具链（实测 Windows 上编出 linux/amd64 二进制，8 MB）：
-
-```powershell
-# 在 Windows 上编 Linux 产物
-$env:CGO_ENABLED = "0"
-$env:GOOS        = "linux"
-$env:GOARCH      = "amd64"
-go build -trimpath -ldflags "-s -w" -o envgear ./cmd/envgear
-```
-
-```bash
-# 在 Linux 上编 Windows 产物
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o envgear.exe ./cmd/envgear
-```
-
-> **交叉编译只解决「能编译」，不解决「能跑」**。这个程序是**宿主机侧的驱动器**：
-> 它调用本机 `docker`，`@control` 阶段的命令在本机执行，兜底 `shell` 在 Windows 上用 PowerShell、
-> 在 Linux 上用 `sh`（`runtime.GOOS` 决定）。所以 linux 二进制只能在 linux 上跑，反之亦然。
-> 另外 `syscall.SIGTERM` 在 Windows 上能编译但不会被投递，Windows 下只有 Ctrl+C（`os.Interrupt`）生效。
-
-### 产物里包含什么
-
-| 内容 | 是否内嵌进二进制 | 说明 |
-|---|---|---|
-| 系统提示词（`prompts/*.md`、`shared/*.md`） | ✅ 是 | 部署时**不需要**带 `prompts/`；放了会覆盖内嵌版本 |
-| `USAGE.md` 的两份模板 | ✅ 是 | 编译期 `go:embed` |
-| `configs/llm.yaml` | ❌ 否 | **运行时必须存在**，或用 `--config` 指向别处 |
-| `docker` CLI + daemon | — | 运行期必需（`doctor` 会检查） |
-
-### 测试
-
-默认不需要 docker：
-
-```bash
-go test ./internal/...
-```
-
-另有一个**真的起容器、打快照、回滚**的用例，默认跳过（它验证的是 `compose + docker commit +
-force-recreate` 这套组合，只读代码无法确认）。需要时显式打开：
-
-```powershell
-$env:ENVGEAR_DOCKER_TEST = "1"
-go test ./internal/container/ -run Live -v
-```
-
-它用 `python:3.11-slim` 起容器，结束会自行清理；镜像走加速器时设 `ENVGEAR_IMAGE_MIRROR`。
-
-## 产出物
-
-```
-runs/<任务标识>/
-├── plan.json / plan.yaml     计划（机器读 / 人读）
-├── summary.md                摘要报告：容器、物料、里程碑、探针、假设、警告
-├── USAGE.md                  怎么用这个环境（见「使用说明」）
-├── state.json                进度快照：每个里程碑的状态与快照 tag，resume 靠它
-├── recipe.jsonl              构建配方：成功且当前有效的命令（Kind 标注进/不进镜像）
-├── docker-compose.yaml       运行期拓扑（官方模式下是 deploy/ 里的 override）
-├── input.json                任务输入
-├── planner/                  规划期会话：transcript.json、tool_calls.jsonl、raw.txt
-├── workers/<容器>/           执行期会话：transcript.json、tool_calls.jsonl、stage-*.md、cmds/cmd-NNN/
-├── evidence/                 探针证据：每个里程碑、每份物料、验收的 stdout/stderr/result
-├── workspace/{src,poc}/      工作目录：源码与 PoC（物料来源）
-├── llm/calls-*.jsonl         每次模型调用的请求与响应（默认开启）
-└── export/                   导出产物：Dockerfile + compose + README（官方模式下是 official/）
-```
-
-## 流水线
-
-```
-planner → prepare → execute → verify → export → verify-export
-   ↓         ↓         ↓         ↓        ↓           ↓
-  计划     起容器+放料  DAG 派发  任务级验收  翻译/交付   导出物能起来
-                                 （四态+测试）  Dockerfile  且验收仍通过
-```
-
-六个阶段都由 `scheduler` 统一串联：它们只实现 `PipelinePhase` 接口，互不调用，
-也不各自决定何时运行。
-
-### 两条部署路径
-
-| 模式 | 何时走 | 流程 | 产物 |
+| 模式 | 适用场景 | 行为 | 产物 |
 |---|---|---|---|
-| `official` | 项目自带 docker 资产（compose / Dockerfile），或官方文档给了模板 | planner 只声明资产位置；**跳过 execute**，由验证器直接验收 | 官方文件 + `compose.envgear.yml`（钉死容器名，便于探针寻址） |
-| `synthesized` | 没有官方资产 | 完整走 worker 把环境搭出来 | 从构建配方翻译出来的 Dockerfile |
+| `official` | 项目自带 compose / Dockerfile，或官方文档给了模板 | 跳过 `execute`，直接准备官方资产并验收 | 官方 compose / Dockerfile / env 示例，加上用于固定容器名的 override |
+| `synthesized` | 没有官方资产 | worker 在容器内逐里程碑搭建环境 | 从构建配方翻译出的 Dockerfile + compose |
 
-判定写在计划的 `guide.deploy.mode`；`official` 时 `stages` 为空，内核不派发 worker。
-官方模式还要求：先按 `.env` 展开镜像变量、按「本地 → 官方源 → 加速器」把镜像备齐，再 `compose up --build`。
+模式由计划里的 `guide.deploy.mode` 决定。`official` 模式下 `stages` 为空，内核不会派发 worker。
 
-### prepare：拓扑准备
-
-**合成模式**：
-
-1. 资源预算：`docker info` 读宿主可用量，按 `resource_budget_ratio`（默认 0.4）封顶后按比例压缩容器配额
-2. 镜像准备：本地 → 官方源 → 加速器
-3. 生成 compose（网络、容器、端口发布）并 `compose up -d`；容器以 `sleep infinity` 常驻，
-   生命周期与命令解耦，worker 全部用 `docker exec` 在里面干活
-4. **把物料复制进容器**（`docker cp`，不用卷），跑 `ready_check` 与 `mounts[].check`
-5. 记下**实际端口映射**（容器端口 → 宿主端口），供 `USAGE.md` 回填
-
-**官方模式**：
-
-1. 定位官方 compose，缺 `.env` 时从 `.env.example` 生成
-2. 按 `.env` 展开 compose 里的镜像变量，逐个把镜像备齐（本地 → 官方源 → 加速器）
-3. 生成 `compose.envgear.yml` 把 `container_name` 钉成我们的命名（否则探针无法寻址）
-4. `docker compose -f 官方 -f override up -d --build`，按 `deploy.services[].ready_cmd` 等就绪
-   （镜像自带 `HEALTHCHECK` 时优先用它的健康状态）
-5. 同样记下实际端口映射
-
-### execute：DAG 派发
-
-- 计划里的 `stages` 物化成 **DAG**：补反向边、算稳定拓扑序、维护节点状态
-- **一个容器一个 worker 长会话，同容器串行；跨容器并行**（受 `max_parallel_workers` 约束）
-- 节点就绪 = 直接前驱全部 `passed`/`skipped`；前置检查全过 → 整段 `skipped`
-- worker 干完 → **内核跑探针**（`sh -lc`，绝对路径）→ 全过才算 `passed`，并 `docker commit` 一个快照
-- 探针失败 → 回滚到最近成功快照 → **换冷重启的 worker**（只带机械事实摘要，区分「确定的/不确定的」）→ 重试
-- 同一失败签名连续 3 次 → 停止盲试，直接进入局部重规划
-- 重试耗尽 → **局部重规划**（失败 stage + 全部下游子图），受 `max_replans` 约束；
-  重规划 agent 是冷启动的，所以我们把「上一版为什么这么切」「已建立的状态」「范围内 stage 的现有定义」一起喂给它
-
-### worker：容器内执行
-
-- 工具只有三个：`shell`（容器内执行）、`read_log`、`grep_log`
-- `shell` 的 `kind` 参数**必填**：`build`（改变环境）或 `probe`（只观测）。这是导出时决定
-  「哪些命令进镜像」的唯一依据——medusa 那轮的配方里 131 条 build 阶段命令只有 11 条真在搭环境
-- 命令完整输出落盘到 `workers/<容器>/cmds/cmd-NNN/`，回给模型的只有「退出码 + 头尾摘要 + 全文路径」
-- 长日志不占上下文：模型用 `grep_log` 定位、`read_log` 看指定行区间
-- 没有联网/物料工具——需要的东西规划期已复制进容器，不该重下源码
-
-### verify：任务级验收
-
-stage 探针全过只说明「环境可能可用」；这里通过才说明「任务达成」。判定**纯代码**，保证可复现。
-
-| 状态 | 判据 | 含义 |
-|---|---|---|
-| `pass` | 断言满足 | 任务达成 |
-| `fail` | 命令跑通了但断言不满足 | 环境不达标 |
-| `invalid` | 退出码 126/127 或验收命令为空 | 验收标准本身有问题 |
-| `inconclusive` | 超时 / 容器不在 / 执行器故障 | 无法判定（会重跑一次） |
-| `skipped` | 环境都没建成 | 没资格跑验收 |
-
-两级验收：
-
-1. **L1 冒烟**：打到用户可见入口（首页 / `admin` / `app` / 接口），web 项目优先断言 HTML 特征
-2. **L2 仓库自带测试**（可选）：计划给了 `deploy.test_cmd` 时在容器内执行，退出码必须为 0。
-   实测 weave 就是靠 `go test ./pkg/...` 通过的这一关
-
-非通过时模型只被允许补一段**归因说明**，不改变四态。
-
-### export：翻译成 Dockerfile
-
-**合成模式**：翻译交给模型做，内核只负责「事实」与「校验」。
-
-| 谁 | 做什么 |
-|---|---|
-| 内核 | 挑出 `kind=build` 的命令（原样，不改写）、给出源码物料映射、标出依赖/产物目录与「构建期连不上其他容器」的命令 |
-| 模型 | 合并 RUN、把 `cd` 提成 `WORKDIR`、去掉日志重定向与探测包装、把后台服务改成前台、挑出启动命令写 `CMD` |
-| 内核 | 校验结构：有 `FROM`、不许 COPY 依赖目录、`COPY` 源必须是声明过的物料、有运行命令就必须有 `CMD` |
-
-为什么不全交给代码：命令到 Dockerfile 不是 1:1 映射。worker 写的 `cd /src && yarn install > /tmp/y.log 2>&1`
-和 Dockerfile 需要的「WORKDIR + 干净 RUN」之间隔着语义判断，规则越堆越像在猜。
-实测对方差最大的一个项目，模型自己发现「原命令用 `; echo EXIT=$?` 丢掉了退出码」并补了 `|| true`。
-
-构建偶尔失败时，把**失败日志 + 上一版 Dockerfile** 交还给模型重写（最多 3 轮），
-而不是由内核猜是哪条命令的问题。
-
-**官方模式**：不做任何翻译，把官方 compose / Dockerfile / env 示例连同我们的 override 一起交付，
-`verify-export` 直接跳过（产物本身就是官方文件，已经在真实环境里跑过）。
-
-### verify-export
-
-用导出的产物**重新构建并启动**，然后**在导出环境里再跑一遍任务级验收**——
-这才是「翻译正确」的证明，而不是「镜像构建成功」。
-
-### 使用说明（USAGE.md）
-
-环境验证通过后，内核按任务类型选一份模板渲染 `USAGE.md`：
-
-- CVE：被测组件与版本、靶场在哪、**触发命令**（HTTP / CLI）、**修复版对照**（必须不触发）、期望证据
-- 项目：入口列表（宿主地址）、怎么进容器、已验证的验收、停止与清理命令
-
-**分工**：路径与 PoC 语义由 planner 写进 `guide.usage`（它自己在规划期实测过）；
-宿主端口由内核回填（端口在 `compose up` 时才分配，规划期不可能知道）。
-planner 一律用**容器内视角**写（`/poc/x.php`、端口 8000），内核负责换成 `127.0.0.1:<宿主端口>`。
-
-### 断点续跑
-
-每个阶段进入/完成、每个里程碑通过/失败都会写一次 `state.json`，所以 Ctrl+C、`kill -9`、机器休眠之后现场都在：
-
-```bash
-envgear resume --run runs/<id>
-```
-
-恢复时**只恢复真正通过/跳过的里程碑**（失败的回退成待办，续跑会重试它们），
-然后从 `prepare` 重跑剩余阶段——已通过的自动跳过，重跑幂等。
-没有 `state.json` 时会明确警告「无法判断进度，会重跑全部里程碑」，不假装有进度。
+---
 
 ## 关键设计
 
-### 物料：复制进容器，不进卷
+**计划是契约。**
+计划使用 `guide/v2` schema，把「给人看的备注」和「内核消费的契约」分层。每个里程碑必须有机器可判定的探针与幂等前置检查；计划本身不能写具体命令（探针除外）。校验器只对破坏不变量的问题硬拒绝，规模与风格问题只给警告。
 
-物料（`guide.mounts[]`）在容器启动后由 `docker cp` 复制进去，**不用 compose 卷**。
+**DAG + 探针 + 快照。**
+阶段性任务被拆分成有向无环图，前置全部满足才会派发。worker 完成后由内核在容器内执行探针；全部通过才算完成，并 `docker commit` 一个快照。失败时回滚到最近成功快照，换一个冷启动的 worker 重试；同一失败签名连续出现 3 次会停止盲试，触发受预算约束的局部重规划。
 
-理由：卷是宿主机目录，不在容器层里——回滚到快照时卷里的改动不会跟着回滚、快照拍不到、
-导出时又得单独把宿主目录塞进构建上下文。三者口径不一致，就会出现「看起来回滚了、实际没有」的环境。
+**一个容器一个长会话 worker。**
+同一容器内的里程碑串行执行，跨容器并行。worker 只保留三个工具：容器内 `shell`、`read_log`、`grep_log`。`shell` 必须标注 `kind=build`（改变环境）或 `kind=probe`（只观测），这是导出时决定哪些命令进入镜像的依据。完整命令输出落盘，回给模型的只有退出码、头尾摘要和日志路径。
 
-复制进去的是**可写副本**：worker 可以直接在里面 `npm install` / `make` / 改配置。
-宿主上的 `local_path` 永远不受影响；副本被改坏也不怕——重试会回滚到快照，容器重建会重新复制一份。
+**物料复制进容器，而不是挂卷。**
+物料在容器启动后通过 `docker cp` 复制进去，成为容器文件系统的一部分。这样快照、回滚、导出看到的状态一致；宿主上的原始文件不受影响，副本被改坏也可以通过回滚或重建恢复。同时还能解决在window跟linux上文件格式的冲突
 
-### 资源预算：谁也超不过宿主
+**资源预算与常驻进程探测。**
+准备阶段读取宿主 Docker 的 CPU / 内存，按比例封顶计划里的资源配额。合成模式下容器需要一个不会退出的前台进程：内核会探测镜像里可用的 `sleep` / `tail`，并同时覆盖 entrypoint 与 command，避免镜像入口或 PATH 导致容器启动即退出；探测不到时退回继承镜像自带入口。
 
-计划里的 `cpus` / `memory` 是规划器按经验写的，它不知道跑在哪台机器上。实测有一轮要了 6 CPU / 10Gi，
-而 Docker VM 只有 12 CPU / 7.4Gi —— 内存超配、容器被 OOM 杀掉、后续探针全部报 `No such container`。
-所以准备阶段会读 `docker info` 的 `NCPU` / `MemTotal`，按比例封顶后再按比例压缩，并把
-「要了多少 / 给了多少」写进日志。
+**导出：事实由调度器给，翻译由模型做。**
+内核负责挑出 `kind=build` 且构建期可重放的命令、源码物料映射、依赖目录和「构建期办不到」的命令；模型负责合并 `RUN`、提取 `WORKDIR`、挑选 `CMD`、处理日志重定向与后台服务。内核只校验结构（`FROM`、`COPY` 源、禁止复制依赖目录等）。构建失败时，把失败日志和上一版 Dockerfile 交给模型修正，最多 3 轮。
 
-### 工具层的安全边界
+**验收与使用说明。**
+任务级验收是纯代码判定：先做 L1 冒烟（访问入口 / 断言页面特征 / 触发 PoC），计划给出 `deploy.test_cmd` 时再执行 L2 仓库测试。非通过时模型只能补充归因说明，不能改变判定。环境通过后，内核按任务类型渲染 `USAGE.md`：planner 用容器内视角写路径与 PoC 语义，内核回填实际宿主端口。
 
-规划期工具**只读外部世界、只写工作目录**，没有工具能修改容器或改系统配置。
-即使规划器被网页内容注入，最坏结果也只是「产出一份烂计划」，会被计划校验器拦下。
+**模型调用可回放。**
+每次模型调用都会写入 `runs/<任务ID>/llm/calls-*.jsonl`，记录请求增量、完整响应、用量、延迟与错误分类；开启 `full_request` 时会保存完整上下文。日志在 `llm.Client` 层用装饰器截获，智能体代码无感知。
 
-唯一有副作用的兜底 `shell` 带破坏性片段拦截与密钥剥离，并限制在工作目录内——
-但它不是沙箱（拦不住命令内部写的绝对路径）。真正的隔离由执行阶段的容器承担。
+---
 
-联网工具不做域名白名单，只做地址空间过滤：拒绝回环 / 私有网段 / 链路本地地址（含云元数据端点）
-与非 HTTP/HTTPS 协议。用量由预算控制（工具调用次数、检索次数、抓取字节数）。
+## 快速开始
 
-### 检索：服务商优先，自建兜底
+### 前置条件
 
-`web_search` 是一个壳，按可用性自动选后端：
+- Docker Engine / Docker Desktop，且 `docker compose` 可用
 
-1. **服务商检索接口**（`tools.retrieval.provider`，例如 DeepSeek 的 `/v1/tools/search`、`/v1/tools/fetch`）：
-   由**我们的代码**执行，可控、可计数、可审计；`web_fetch` 优先用它拿 Markdown；
-2. **自建后端**（`web_search.builtin_backend`）+ 本地 HTTP 抓取；
-3. **服务端原生检索**（能力开关 `allow_native_web_search`）：模型在服务商侧检索，我们看不到过程。
+### 1. 配置密钥
 
-**planner 默认关掉原生检索**：开着的时候检索发生在服务商侧、结果并进同一次 completion，
-`tool_calls` 里看不到「到底查了什么、读了哪一页」。实测有一轮 61 次工具调用里 `web_fetch` 只有 1 次，
-官方部署文档一页都没读——原生检索只给了摘要却没落到抓取。关掉后模型必须显式调用
-`web_search` → `web_fetch`，全程可审计。
+密钥只通过环境变量或命令行传入，不写入配置文件。也可通过`api_key`硬编码写进`llm.yaml`
 
-### 工具装配：一个 Profile 决定要哪些工具组
-
-`tools.Assemble(profile, opts)` 按声明装配，而不是为每个智能体复制一份代码：
-
-```go
-type Profile struct {
-    Name       string
-    FS         bool // fs_list / fs_read / fs_grep / fs_find
-    Web        bool // web_search / web_fetch
-    Material   bool // download / unpack / git_clone
-    Shell      bool // shell（兜底）
-    Background bool // background_run / background_poll
-    SubAgent   bool // spawn_subagent
-}
+```bash
+# Linux / macOS
+export DEEPSEEK_API_KEY="sk-..."
+# 需要代理时
+export HTTPS_PROXY="http://127.0.0.1:7897"
 ```
-
-规划器用 `tools.ReconProfile`：文件系统 4 个、联网 2 个、物料 3 个（`git_clone` 取决本机是否装了 git）、
-兜底 `shell`、后台 2 个、子智能体 1 个——只读外部世界 + 把物料取到工作目录。
-worker 不走这套装配：它的工具面刻意只保留容器内三个（见「worker」一节），避免它跑去做规划期的活。
-
-### 上下文压缩阈值：按模型窗口算，不写死
-
-`agent.max_context_chars: 0`（默认）表示按 provider 的 `context_window_tokens` 自动推算：
-
-```
-阈值字符数 = 窗口 token × 3 字符/token × 70%
-```
-
-128k 窗口 → 约 268,800 字符；1M 窗口 → 约 2,100,000 字符。不写死是因为同一个阈值对 128k 会在快满时才压缩、
-对 1M 会在只用了百分之几时白压一次。
-
-### 计划的硬约束
-
-计划里不能出现具体命令（只给方向），每个里程碑必须有机器可判定的探针与幂等前置检查，
-执行容器的镜像必须固定 tag。校验器「偏向放手」：只有破坏这些不变量才硬拒绝，规模与风格问题只警告。
-
-`usage` 块的校验偏向「保证描述的东西真实存在」：容器名必须在 `containers` 里、`access[].port` 必须是
-该容器声明过的端口、`poc.harness` 若写 `material:x` 则 `x` 必须已声明、`poc.negative` 非空则必须有
-`cve.patch_version`。`project_run` 缺 `access`、`cve_repro` 缺 `poc` 都会被拒——否则用户拿到的说明书是空的。
-
-## 目录结构
-
-```
-EnvGear/
-├── cmd/envgear/          命令行入口（run / resume / reexport / doctor）
-├── configs/llm.yaml       运行侧配置：服务商、角色绑定、工具参数、资源预算
-├── prompts/               系统提示词（可被磁盘覆盖）
-│   ├── planner.system.md  planner.repair.md  planner.replan.md
-│   ├── worker.system.md   verify.diagnose.md export.dockerfile.md
-│   └── shared/{subagent,compaction}.system.md
-├── internal/
-│   ├── agent/             智能体基类：对话循环、压缩、重试、后台、子智能体、长会话历史
-│   ├── config/            配置加载与角色解析
-│   ├── container/         控制面：compose 编排、镜像加速、快照、回滚、端口映射、回收
-│   ├── contracts/         计划结构 + 物化 + 校验 + StageGraph（DAG 状态机）
-│   ├── exec/              执行原语：容器内/宿主机跑命令 + 断言求值
-│   ├── llm/               模型客户端（OpenAI 兼容协议）
-│   ├── llmlog/            模型调用日志（Client 装饰器 + JSONL 记录器）
-│   ├── planner/           规划器
-│   ├── preflight/         环境自检
-│   ├── prompts/           提示词加载器（内嵌 + 磁盘覆盖）
-│   ├── scheduler/         调度器 + 六个流水线阶段 + 导出翻译 + 使用说明渲染
-│   │   └── templates/     USAGE.md 的两份渲染模板（CVE / 项目部署）
-│   ├── tools/             规划期工具层：文件系统、联网、物料获取、后台执行
-│   └── worker/            执行智能体：容器内 shell + 读落盘日志
-└── testdata/              调试用样例项目
-```
-
-## 模型调用日志
-
-每次调用都会往 `runs/<任务标识>/llm/calls-*.jsonl` 追加一行，记录**本次新增的消息全文 +
-完整上下文的结构摘要 + 完整响应（含未建模字段，如 `reasoning_content`）+ 用量 + 延迟 + 错误分类**。
-`full_request: true` 时额外存完整上下文，可离线回放。
-
-它是在 `llm.Client` 这一层用装饰器截获的，智能体代码完全不感知：
-
-```go
-client := llmlog.Wrap(llm.NewOpenAI(opts), recorder, "planner")
-```
-
-开关与参数在 `configs/llm.yaml` 的 `logging.llm_calls` 下，默认开启、默认脱敏。
-细节见 [`docs/llm-call-log.md`](docs/llm-call-log.md)。
-
-## 配置说明
-
-`configs/llm.yaml` 已预置三家 OpenAI 兼容服务商：DeepSeek、智谱 GLM、阿里云百炼。
-密钥只通过环境变量（`api_key_env`）或命令行 `--api-key` 提供，不落盘。
-
-**每个字段的含义、可选值、默认值与「是否真的生效」见 [`docs/llm-config.md`](docs/llm-config.md)。**
-计划字段见 [`docs/plan-fields.md`](docs/plan-fields.md)，检索选型见 [`docs/retrieval.md`](docs/retrieval.md)。
 
 ```powershell
-$env:GLM_API_KEY = "..."
-go run ./cmd/envgear run --task "..." --provider glm
+# Windows PowerShell
+$env:DEEPSEEK_API_KEY = "sk-..."
+$env:HTTPS_PROXY = "http://127.0.0.1:7897"
 ```
 
-## 已知边界
+### 2. 环境自检
 
-- **验收没做自动差分验证**：计划的 `usage.poc.negative` 会给用户一条「修复版必须不触发」的对照命令，
-  `acceptance.negative_on_image` 也会被校验与记录，但验收阶段不会自动起修复版容器去比对。
-- **验收失败不触发重规划**：`verify` 判 `fail` 就结束任务并写清原因，交由人决策；
-  只有 worker 侧重试耗尽才会触发局部重规划。
-- **合成模式的容器是「空壳」**（PID 1 是 `sleep infinity`，服务由 worker 启动，见「prepare」）。
-  机器重启后
-  `docker start` 只会把空壳拉起来，业务进程不会自动恢复。官方模式没有这个问题（镜像自带 entrypoint）。
-- **`USAGE.md` 依赖 planner 写 `usage` 块**：老计划没有该块时不生成说明书（只写一条日志），
-  但仍然会写 `summary.md`；CVE 任务缺 `usage` 会在计划校验时给警告。
-- **导出翻译依赖模型**：模型不可用时导出直接失败（不再有「内核自己拼文本」的兜底路径），
-  这是刻意的——两套翻译器会让产物不可预测。
-- **导出验证对「诊断命令极多」的项目可能不收敛**：构建失败的重译只有 3 轮，
-  用尽后按设计**停止任务**并报告失败原因，不会留下跑不起来的产物。
-- 导出时物料会**整份复制进构建上下文**（自包含的代价）。大仓库（含 `node_modules`）会让
-  `export/` 达到数百 MB，且 Windows 上可能触及路径长度上限。
-- 规划期会把网络失败并入规划失败；补偿是规划无副作用，可整体重试。
-- DuckDuckGo 自带检索是 best-effort，生产环境建议配 SearXNG。
+不调用模型，不消耗额度：
+
+```bash
+go run ./cmd/envgear doctor
+```
+
+### 3. 跑完整任务工作流
+
+```bash
+go run ./cmd/envgear run \
+  --task "复现 CVE-2021-41773，Apache httpd 2.4.49，最后要能读到 /etc/passwd"
+```
+
+任务描述也可以从文件读取：
+
+```bash
+go run ./cmd/envgear run --task-file task.txt --id my-task
+```
+
+### 4. 中断后继续
+
+```bash
+go run ./cmd/envgear resume --run runs/my-task
+```
+
+已通过的里程碑会自动跳过；失败的回退为待办并重试。进度保存在 `state.json`，每次阶段切换和里程碑变化都会落盘。
+
+### 5. 只重跑导出相关阶段
+
+```bash
+go run ./cmd/envgear reexport --run runs/my-task --phases export,verify-export
+```
+
+### 常用选项
+
+| 选项 | 说明 |
+|---|---|
+| `--task` / `--task-file` | 任务描述或描述文件 |
+| `--id` / `--out` | 任务标识与产出根目录 |
+| `--config` / `--prompts` | 运行配置与提示词目录 |
+| `--provider` / `--model` / `--api-key` | 临时覆盖服务商、模型或密钥 |
+| `--allow-autofill` | 缺失信息时是否允许自动假设（默认 `true`） |
+| `--plan` | 直接加载已有计划，跳过规划阶段 |
+| `--cleanup` | 任务结束后回收容器与快照镜像 |
+| `--max-wall-clock` | 覆盖计划里的任务墙钟（秒） |
+| `--skip-checks` / `--require-runtime` | 跳过自检 / 把容器运行时缺失视为硬失败 |
+| `--log-level` | `debug` / `info` / `warn` / `error` |
+
+`envgear plan` 是 `envgear run` 的同义名。完整参数见 `envgear --help`。
+
+---
+
+## 配置
+
+运行配置文件在 `configs/llm.yaml`，主要包括：
+
+- `providers`：OpenAI 兼容服务商，预置 DeepSeek、智谱 GLM、阿里云百炼
+- `roles`：`planner` / `worker` / `analyzer` 使用哪个 provider、是否允许原生联网、步数上限
+- `agent`：步数、上下文压缩阈值、重试、工具超时、温度、单会话墙钟
+- `tools.runtime`：镜像加速、探针/就绪超时、资源预算比例、并行 worker 数、重规划次数、快照与回滚开关
+- `tools.retrieval` / `tools.web_search` / `tools.web_fetch`：检索后端与抓取限制
+- `logging.llm_calls`：模型调用日志开关、脱敏、轮转与完整上下文选项
+
+该文件不会内嵌进二进制，运行时必须存在，或用 `--config` 指向其他路径。系统提示词默认内嵌；当 `--prompts` 指向的目录存在时，同名文件会覆盖内嵌版本，便于调试提示词而不重新编译。
+
+字段含义与默认值见 [`docs/llm-config.md`](docs/llm-config.md)。
+
+---
+
+## 产物目录
+
+```text
+runs/<任务ID>/
+├── plan.json / plan.yaml      计划：机器读 / 人读
+├── plans/                     重规划前的历史计划版本
+├── input.json                 任务输入
+├── summary.md                 摘要报告：容器、物料、里程碑、探针、假设、警告
+├── USAGE.md                   环境使用说明
+├── state.json                 进度与快照信息，resume 依赖它
+├── recipe.jsonl               构建配方：成功且当前有效的命令
+├── docker-compose.yaml        合成模式的运行期拓扑
+├── deploy/                    官方模式的容器名 override
+├── run.log                    运行日志
+├── workspace/src              源码物料
+├── workspace/poc              PoC 物料
+├── planner/                   规划会话、工具调用、原始回答
+├── workers/<容器>/            执行会话、命令输出、stage 记录
+├── evidence/                  探针与验收的 stdout / stderr / result
+├── llm/calls-*.jsonl          模型调用记录
+└── export/                    导出物：Dockerfile、compose、README
+```
+
+官方部署模式下，`export/` 下是 `official/`，内容为官方 compose / Dockerfile / env 文件。
+
+---
+
+## 项目结构
+
+```text
+EnvGear/
+├── cmd/envgear/           命令行入口：run / plan / resume / reexport / doctor
+├── configs/llm.yaml        运行侧配置
+├── prompts/                系统提示词（内嵌进二进制，可由磁盘目录覆盖）
+├── docs/                   设计文档：配置、计划字段、检索、调用日志、智能体基类
+├── internal/
+│   ├── agent/              智能体基类：对话循环、上下文压缩、重试、后台与子智能体
+│   ├── config/             配置加载与角色解析
+│   ├── container/          容器控制面：compose、镜像、快照、回滚、端口、常驻进程
+│   ├── contracts/          计划结构、校验、规范化与 StageGraph
+│   ├── exec/               容器内 / 宿主机命令执行与断言求值
+│   ├── llm/                OpenAI 兼容模型客户端
+│   ├── llmlog/             模型调用日志装饰器与 JSONL 记录器
+│   ├── planner/            规划器
+│   ├── preflight/          环境自检
+│   ├── prompts/            提示词加载器
+│   ├── scheduler/          流水线编排、六个阶段、导出翻译、使用说明渲染
+│   ├── tools/              规划期工具：文件系统、联网、物料、后台执行
+│   └── worker/             容器内执行智能体
+└── testdata/               调试用样例项目
+```
+
+---
+
+## 构建与测试
+
+```bash
+# 构建
+go build -o envgear ./cmd/envgear
+
+# 发布构建（去符号、去绝对路径）
+go build -trimpath -ldflags "-s -w" -o envgear ./cmd/envgear
+
+# 单元测试（默认不需要 Docker）
+go test ./internal/...
+```
+
+项目没有 cgo，可以交叉编译；但它是一个**宿主机侧驱动器**，会调用本机 Docker，并在 `@control` 阶段执行宿主机命令，因此二进制应在对应操作系统上运行。
+
+有一个会真实起容器、打快照并回滚的用例，默认跳过：
+
+```bash
+ENVGEAR_DOCKER_TEST=1 go test ./internal/container/ -run Live -v
+```
+
+---
+
+## 文档
+
+- [`docs/llm-config.md`](docs/llm-config.md) — 运行配置的字段、默认值与生效范围
+- [`docs/plan-fields.md`](docs/plan-fields.md) — `guide/v2` 计划字段说明
+- [`docs/retrieval.md`](docs/retrieval.md) — 联网检索的两条路径与选型
+- [`docs/llm-call-log.md`](docs/llm-call-log.md) — 模型调用日志格式
+- [`docs/agent-api.md`](docs/agent-api.md) — 智能体基类与工具契约
+

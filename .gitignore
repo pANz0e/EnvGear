@@ -3,6 +3,7 @@
 /envgear
 *.exe
 *.test
+README.old.md
 
 # 运行产物（每次跑都会生成，不入库）
 /runs/
